@@ -210,6 +210,10 @@
                 contents: [{ parts: [{ text: 'Instruction: ' + systemInstruction + '\n\nUser: ' + userPrompt }] }],
                 tools: [{ google_search: {} }]
             };
+            // Suhu rendah membantu kepatuhan pada markup tabel/daftar tanpa mengubah isi hukum.
+            if (options && typeof options.temperature === 'number') {
+                payload.generationConfig = { temperature: options.temperature };
+            }
             let last = { reason: 'unknown' };
 
             for (const modelName of GROUNDING_MODELS) {
@@ -329,7 +333,7 @@
         };
 
         // Alur utama: cache dulu (tanpa biaya), grounding hanya saat cache miss.
-        const askGrounded = async ({ db, appId, userId, question, prompt, systemInstruction, signal }) => {
+        const askGrounded = async ({ db, appId, userId, question, prompt, systemInstruction, signal, temperature }) => {
             if (groundingIsTrivial(question)) return { ok: true, skipped: true };
             const key = groundingCacheKey(question);
             const cached = await groundingReadCache(db, appId, userId, key);
@@ -344,7 +348,7 @@
                     fetchedAt: cached.fetchedAt
                 };
             }
-            const result = await callGroundedAI(prompt, systemInstruction, { signal: signal });
+            const result = await callGroundedAI(prompt, systemInstruction, { signal: signal, temperature: typeof temperature === 'number' ? temperature : 0.25 });
             if (!result.ok) return result;
             await groundingWriteCache(db, appId, userId, key, {
                 question: question,
@@ -2673,6 +2677,458 @@ Output the complete MOU document starting directly with the title. NO conversati
             '- Bagian REFERENSI SUMBER memuat satu rujukan per baris, format: "Nama Peraturan Nomor X Tahun Y — Pasal Z (sumber: domain)". Hanya rujuk sumber yang benar-benar Anda gunakan.'
         ].join('\n');
 
+        // --- TRA ENGINE:START ---
+        // Mesin intent + kontrak format jawaban modul Tanya Rara.
+        // Murni JavaScript (tanpa React/DOM) supaya bisa diuji otomatis di tests/tra-engine.test.mjs.
+        const TraEngine = (() => {
+            const TYPE_META = {
+                table: { label: 'Tabel', intent: 'table_generation' },
+                comparison: { label: 'Tabel perbandingan', intent: 'legal_comparison' },
+                list: { label: 'Daftar', intent: 'list_generation' },
+                timeline: { label: 'Kronologi', intent: 'timeline' },
+                calculation: { label: 'Perhitungan', intent: 'legal_calculation' },
+                risk: { label: 'Penilaian risiko', intent: 'risk_assessment' },
+                document: { label: 'Dokumen hukum', intent: 'legal_drafting' },
+                summary: { label: 'Ringkasan', intent: 'document_summary' },
+                translation: { label: 'Terjemahan', intent: 'translation' },
+                text: { label: 'Uraian hukum', intent: 'legal_explanation' }
+            };
+
+            const OUTPUT_ALIASES = {
+                table: 'table', table_generation: 'table', comparison_table: 'comparison', comparison: 'comparison', legal_comparison: 'comparison',
+                list: 'list', list_generation: 'list', timeline: 'timeline', calculation: 'calculation',
+                risk: 'risk', risk_assessment: 'risk', document: 'document', legal_document: 'document', legal_drafting: 'document',
+                summary: 'summary', document_summary: 'summary', executive_summary: 'summary', translation: 'translation',
+                text: 'text', legal_explanation: 'text', general_question: 'text', structured_text: 'text'
+            };
+
+            // Urutan penting: format yang lebih spesifik diperiksa lebih dulu.
+            const INTENT_RULES = [
+                {
+                    type: 'document', intent: 'legal_drafting', patterns: [
+                        /\b(buat|buatkan|susun|susunkan|draft|draftkan|rancang|tulis|tuliskan|generate)\w*\s+(draft|draf|perjanjian|kontrak|klausul|surat|akta|kuasa|somasi|mou|memorandum|kesepakatan|addendum|pkwt)\b/i,
+                        /\b(draft|draf)\s+(perjanjian|kontrak|klausul|surat|akta|kuasa|somasi|mou|kesepakatan)\b/i,
+                        /\b(perjanjian|kontrak)\s+(penyelesaian|perdamaian|kerja\s*sama|kerjasama|jual\s*beli|sewa|utang)\b/i,
+                        /\b(legal\s+drafting|drafting)\b/i
+                    ]
+                },
+                {
+                    type: 'calculation', intent: 'legal_calculation', patterns: [
+                        /\b(hitung|hitungkan|menghitung|perhitungan|kalkulasi|kalkulator)\b/i,
+                        /\bberapa\s+(denda|bunga|nilai|jumlah|persentase|pajak|kompensasi|ganti\s*rugi|pesangon|upah|biaya)\b/i,
+                        /\b(rumus|formula)\s+(perhitungan|denda|bunga)\b/i
+                    ]
+                },
+                {
+                    type: 'timeline', intent: 'timeline', patterns: [
+                        /\b(kronologi|kronologis|timeline|time\s*line|linimasa|urutan\s+waktu|alur\s+waktu|tahapan\s+proses)\b/i
+                    ]
+                },
+                {
+                    type: 'table', intent: 'table_generation', patterns: [
+                        /\btabel\b/i, /\bmatriks\b/i, /\btabular\b/i, /\b(kolom|baris)\s+tabel\b/i
+                    ]
+                },
+                {
+                    type: 'risk', intent: 'risk_assessment', patterns: [
+                        /\b(analisis|penilaian|identifikasi|profil|matriks)\s+risiko\b/i,
+                        /\brisiko\s+hukum\b/i,
+                        /\b(tingkat|level|skala)\s+risiko\b/i,
+                        /\brisk\s+assessment\b/i
+                    ]
+                },
+                {
+                    type: 'comparison', intent: 'legal_comparison', patterns: [
+                        /\b(bandingkan|bandingkanlah|membandingkan|perbandingan|komparasi|komparatif)\b/i,
+                        /\bversus\b/i, /\bvs\.?\b/i,
+                        /\bperbedaan\s+(antara|dari|ketentuan|pasal)\b/i
+                    ]
+                },
+                {
+                    type: 'list', intent: 'list_generation', patterns: [
+                        /\b(daftar|daftarkan|list|sebutkan|checklist|cek\s*list)\b/i,
+                        /\bapa\s+saja\b/i,
+                        /\b(dokumen|syarat|persyaratan)\s+(apa|yang)\b/i
+                    ]
+                },
+                { type: 'summary', intent: 'executive_summary', patterns: [/\b(executive\s+summary|ringkasan\s+eksekutif|memo\s+satu\s+halaman)\b/i] },
+                { type: 'translation', intent: 'translation', patterns: [/\b(terjemah|terjemahkan|menerjemahkan|translate|translation)\b/i, /\bdalam\s+bahasa\s+(inggris|indonesia|mandarin|arab)\b/i, /\benglish\s+version\b/i] },
+                { type: 'summary', intent: 'document_summary', patterns: [/\b(ringkas|ringkaskan|rangkum|rangkumkan|summarize|summarise|ringkasan|summary)\b/i] },
+                { type: 'text', intent: 'legal_explanation', patterns: [/\b(jelaskan|jelaskanlah|menjelaskan|uraikan|terangkan|mengapa|kenapa|bagaimana|apa\s+itu|definisi|maksud|arti|pengertian)\b/i] }
+            ];
+
+            const normalize = (value) => String(value || '').replace(/\r/g, '').replace(/\u00a0/g, ' ');
+
+            const normalizeOutputType = (value) => {
+                const key = String(value || '').toLowerCase().replace(/[\s-]+/g, '_');
+                return OUTPUT_ALIASES[key] || '';
+            };
+
+            const typeLabel = (type) => (TYPE_META[normalizeOutputType(type)] || TYPE_META.text).label;
+
+            const topicFrom = (question) => {
+                const stop = /^(buatkan|buat|bikin|saya|kami|tolong|minta|berikan|jelaskan|bandingkan|susun|tulis|dalam|bentuk|tabel|daftar|dan|atau|yang|untuk|dari|antara|mengenai|tentang|adalah|ini|itu|tersebut|the|and|with|for|between|please|make|create|explain)$/i;
+                return normalize(question).replace(/[?.!,;:]/g, ' ').split(/\s+/)
+                    .filter(word => word.length > 3 && !stop.test(word))
+                    .slice(0, 4).join(' ');
+            };
+
+            // DETEKSI 1: intent (tugas) dan format keluaran (cara penyajian) dipisah.
+            const detectIntent = (question) => {
+                const raw = normalize(question).trim();
+                const rule = INTENT_RULES.find(item => item.patterns.some(pattern => pattern.test(raw))) || null;
+                const type = rule ? rule.type : 'text';
+                return {
+                    intent: rule ? rule.intent : 'general_question',
+                    output_type: type,
+                    label: TYPE_META[type].label,
+                    explicit: !!rule,
+                    topic: topicFrom(raw),
+                    question: raw
+                };
+            };
+
+            // DETEKSI 2: instruksi format yang dikirim ke model. Model tetap bebas
+            // menyusun isi hukum; yang diatur hanya markup agar bisa dirender.
+            const FORMAT_BODIES = {
+                table: [
+                    '- Tulis SATU tabel Markdown dengan bentuk persis seperti ini (setiap baris dipisah newline):',
+                    '  | Aspek | Objek A | Objek B |',
+                    '  | --- | --- | --- |',
+                    '  | isi | isi | isi |',
+                    '- Baris pertama = header, baris kedua WAJIB baris pemisah (---), baris berikutnya = data.',
+                    '- Satu baris = satu baris tabel. JANGAN menulis seluruh tabel dalam satu baris dan JANGAN memakai koma/titik dua sebagai pemisah kolom.',
+                    '- Jumlah sel tiap baris harus sama dengan jumlah kolom header. Isi sel ringkas (maksimal sekitar 18 kata).',
+                    '- Bila pengguna juga meminta penjelasan/kesimpulan, letakkan SETELAH tabel dengan judul "## Kesimpulan".'
+                ],
+                comparison: [
+                    '- Kolom pertama = aspek pembeda; kolom berikutnya = objek yang dibandingkan.',
+                    '- Tulis tabel Markdown: header, baris pemisah | --- | --- |, lalu satu baris per aspek pembeda.',
+                    '- Baris terakhir boleh "Dasar hukum" berisi pasal/rujukan yang benar-benar digunakan.',
+                    '- Bila diminta, tambahkan "## Kesimpulan" berisi perbedaan kunci dan implikasi hukum SETELAH tabel.',
+                    '- Jangan menulis tabel sebagai paragraf atau satu baris panjang.'
+                ],
+                list: [
+                    '- Gunakan daftar bernomor "1. " atau bullet "- ", satu item per baris.',
+                    '- Boleh ada rincian menjorok di bawah item dengan "- ".',
+                    '- Jangan menyusun daftar sebagai paragraf berderet atau dipisah titik koma.'
+                ],
+                timeline: [
+                    '- Tulis tabel Markdown 4 kolom: | Tanggal/Tahap | Peristiwa | Konsekuensi Hukum | Dasar Hukum |',
+                    '- Urutkan kronologis dari kejadian paling awal. Bila tanggal tidak diketahui, gunakan tahap (mis. "Hari ke-1", "Setelah kesepakatan").',
+                    '- Sertakan baris pemisah | --- | --- | --- | --- | dan jangan menggabungkan beberapa tahap dalam satu baris.'
+                ],
+                calculation: [
+                    '- Tulis "## Parameter" berisi tabel | Parameter | Nilai | Sumber/Asumsi |.',
+                    '- Tulis "## Rumus" berisi satu baris rumus yang dipakai.',
+                    '- Tulis "## Perhitungan" berisi langkah angka yang dapat diperiksa.',
+                    '- Tulis "## Hasil" berisi nilai akhir dan satu kalimat penjelas.',
+                    '- Bila parameter kurang, jangan mengarang angka: sebutkan parameter yang belum diketahui.'
+                ],
+                risk: [
+                    '- Tulis tabel | Risiko | Tingkat | Dasar Hukum/Isu | Implikasi | Mitigasi |.',
+                    '- Kolom Tingkat hanya berisi: Rendah, Sedang, Tinggi, atau Kritis.',
+                    '- Setelah tabel, tambahkan "## Rekomendasi Mitigasi" bila perlu.'
+                ],
+                document: [
+                    '- Awali dengan judul dokumen sebagai heading level 1 ("# JUDUL DOKUMEN").',
+                    '- Susun struktur dokumen: para pihak, recital ("Bahwa ..."), pasal bernomor ("## PASAL 1"), ayat bernomor, dan bagian tanda tangan bila relevan.',
+                    '- Jangan mengarang nama pihak, tanggal, atau nomor akta: gunakan placeholder seperti [NAMA PIHAK] dan [TANGGAL].',
+                    '- Setelah dokumen, tambahkan "## Catatan" berisi hal yang wajib diisi/diverifikasi.'
+                ],
+                summary: [
+                    '- Gunakan bagian berurutan: "## Ringkasan", "## Temuan Kunci", "## Risiko", "## Rekomendasi".',
+                    '- Temuan dan rekomendasi berupa daftar ringkas, bukan paragraf panjang.'
+                ],
+                translation: [
+                    '- Terjemahkan seluruh jawaban tanpa menambah atau mengurangi makna hukum.',
+                    '- Pertahankan istilah hukum kunci dalam tanda kurung bila perlu.'
+                ],
+                text: [
+                    '- Jawab natural dan langsung. Gunakan heading/daftar hanya bila membantu keterbacaan.',
+                    '- Jangan memaksakan tabel, kartu, atau bagian bernomor untuk pertanyaan sederhana.'
+                ]
+            };
+
+            const formatDirective = (spec) => {
+                const type = normalizeOutputType(spec && spec.output_type) || 'text';
+                const structured = type !== 'text';
+                const lines = [
+                    'FORMAT KELUARAN YANG DIMINTA PENGGUNA: ' + (spec && spec.label ? spec.label : TYPE_META[type].label).toUpperCase() + '.',
+                    'Topik: ' + ((spec && spec.topic) || 'tidak disebutkan') + '.'
+                ];
+                if (structured) {
+                    lines.push('Baris pertama jawaban WAJIB berisi metadata tepat satu baris: <<rara output=' + type + ' title="judul singkat">>');
+                    lines.push('Setelah baris metadata itu, tulis jawaban sesuai instruksi berikut.');
+                }
+                lines.push('');
+                lines.push(...(FORMAT_BODIES[type] || FORMAT_BODIES.text));
+                lines.push('');
+                lines.push('ATURAN WAJIB:');
+                lines.push('- Ikuti format di atas meskipun pengguna tidak menyebut kata "format". Jangan mengubah fakta hukum demi tampilan.');
+                lines.push('- Jangan mengarang nomor pasal, peraturan, putusan, status berlaku, atau URL. Bila tidak yakin tulis "perlu verifikasi".');
+                lines.push('- Sitasi [1], [2], ... hanya untuk sumber yang benar-benar tersedia pada panel sumber. Jangan membuat nomor sumber baru.');
+                return lines.join('\n');
+            };
+
+            // ---------- 2. KONTRAK OUTPUT: metadata <<rara ...>> + markdown ----------
+            const ENVELOPE_RE = /^\s*<<\s*rara\s+output\s*=\s*([a-z_]+)\s*(?:title\s*=\s*"([^"]*)")?\s*>>\s*$/i;
+            const LOOSE_ENVELOPE_RE = /^\s*<<[^<>]*rara[^<>]*>>\s*$/i;
+
+            const parseEnvelope = (text) => {
+                const lines = normalize(text).split('\n');
+                let envelope = null;
+                const kept = [];
+                lines.forEach(line => {
+                    const match = line.match(ENVELOPE_RE);
+                    if (match) {
+                        if (!envelope) envelope = { output_type: normalizeOutputType(match[1]), title: (match[2] || '').trim() };
+                        return;
+                    }
+                    if (LOOSE_ENVELOPE_RE.test(line)) return;
+                    kept.push(line);
+                });
+                const body = kept.join('\n').replace(/^\s*\n+/, '').replace(/\s+$/, '');
+                return { envelope, body };
+            };
+
+            const splitTableRow = (line) => {
+                let source = String(line || '').trim();
+                if (source.startsWith('|')) source = source.slice(1);
+                if (source.endsWith('|')) source = source.slice(0, -1);
+                const cells = [];
+                let buffer = '';
+                for (let i = 0; i < source.length; i += 1) {
+                    const char = source[i];
+                    if (char === '\\' && source[i + 1] === '|') { buffer += '|'; i += 1; continue; }
+                    if (char === '|') { cells.push(buffer.trim()); buffer = ''; continue; }
+                    buffer += char;
+                }
+                cells.push(buffer.trim());
+                return cells;
+            };
+
+            const isDelimiterRow = (line) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(String(line || ''));
+            const pipeCount = (line) => (String(line || '').match(/\|/g) || []).length;
+
+            const isTableRow = (line) => {
+                const text = String(line || '').trim();
+                if (!text) return false;
+                if (isDelimiterRow(text)) return true;
+                if (text.startsWith('|')) return text.length > 2 && pipeCount(text) >= 2;
+                if (/[.!?]\s*$/.test(text)) return false;
+                return pipeCount(text) >= 2 && /\S\s*\|\s*\S/.test(text);
+            };
+
+            const parseTable = (rawLines) => {
+                const lines = (rawLines || []).map(line => String(line || '').trim()).filter(Boolean);
+                const contentLines = lines.filter(line => !isDelimiterRow(line));
+                if (contentLines.length < 2) return null;
+                const matrix = contentLines.map(splitTableRow);
+                const columns = matrix[0].map(cell => cell || ' ');
+                if (columns.length < 2) return null;
+                const rows = matrix.slice(1)
+                    .map(cells => {
+                        const padded = cells.slice(0, columns.length);
+                        while (padded.length < columns.length) padded.push('');
+                        return padded;
+                    })
+                    .filter(cells => cells.some(cell => String(cell).trim() !== ''));
+                if (rows.length === 0) return null;
+                return { columns, rows };
+            };
+
+            const parseBlocks = (text) => {
+                const lines = normalize(text).split('\n');
+                const blocks = [];
+                let paragraph = [];
+                let list = null;
+                let tableLines = null;
+
+                const flushParagraph = () => {
+                    if (paragraph.length) blocks.push({ type: 'paragraph', text: paragraph.join('\n').trim() });
+                    paragraph = [];
+                };
+                const flushList = () => {
+                    if (list) blocks.push(list);
+                    list = null;
+                };
+                const flushTable = () => {
+                    if (!tableLines) return;
+                    const table = parseTable(tableLines);
+                    if (table) blocks.push(Object.assign({ type: 'table' }, table));
+                    else blocks.push({ type: 'paragraph', text: tableLines.join('\n') });
+                    tableLines = null;
+                };
+
+                for (let i = 0; i < lines.length; i += 1) {
+                    const raw = lines[i];
+                    const line = raw.trim();
+
+                    if (!line) {
+                        // Baris kosong tidak memutus tabel (model sering memberi jarak antar baris).
+                        if (tableLines) continue;
+                        flushList(); flushParagraph();
+                        continue;
+                    }
+
+                    if (!tableLines && isTableRow(line)) {
+                        let next = i + 1;
+                        while (next < lines.length && !lines[next].trim()) next += 1;
+                        const nextLine = next < lines.length ? lines[next].trim() : '';
+                        if (nextLine && (isTableRow(nextLine) || isDelimiterRow(nextLine))) {
+                            flushParagraph(); flushList();
+                            tableLines = [line];
+                            continue;
+                        }
+                    }
+                    if (tableLines && isTableRow(line)) { tableLines.push(line); continue; }
+                    if (tableLines) flushTable();
+
+                    const heading = line.match(/^(#{1,6})\s+(.+)$/);
+                    if (heading) {
+                        flushParagraph(); flushList();
+                        blocks.push({ type: 'heading', level: heading[1].length, text: heading[2].replace(/\*\*/g, '').trim() });
+                        continue;
+                    }
+                    if (/^\*\*[^*]+\*\*$/.test(line)) {
+                        flushParagraph(); flushList();
+                        blocks.push({ type: 'heading', level: 3, text: line.replace(/\*\*/g, '').trim() });
+                        continue;
+                    }
+                    if (line.startsWith('>')) {
+                        flushParagraph(); flushList();
+                        const content = line.replace(/^>+\s*/, '');
+                        const last = blocks[blocks.length - 1];
+                        if (last && last.type === 'quote') last.text += '\n' + content;
+                        else blocks.push({ type: 'quote', text: content });
+                        continue;
+                    }
+                    if (/^\s{2,}\S/.test(raw) && list && list.items.length) {
+                        list.items[list.items.length - 1] += ' ' + line.replace(/^[-*•]\s+/, '');
+                        continue;
+                    }
+                    const ordered = line.match(/^\d+[.)]\s+(.+)$/);
+                    if (ordered) {
+                        flushParagraph();
+                        if (!list || !list.ordered) { flushList(); list = { type: 'list', ordered: true, items: [] }; }
+                        list.items.push(ordered[1].trim());
+                        continue;
+                    }
+                    const bullet = line.match(/^[-*•]\s+(.+)$/);
+                    if (bullet) {
+                        flushParagraph();
+                        if (!list || list.ordered) { flushList(); list = { type: 'list', ordered: false, items: [] }; }
+                        list.items.push(bullet[1].trim());
+                        continue;
+                    }
+                    if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+                        flushParagraph(); flushList();
+                        blocks.push({ type: 'divider' });
+                        continue;
+                    }
+                    flushList();
+                    paragraph.push(line);
+                }
+                flushTable(); flushList(); flushParagraph();
+                return blocks;
+            };
+
+            const resolveMode = (blocks, format) => {
+                const declared = normalizeOutputType(format && format.output_type);
+                const hasTable = (blocks || []).some(block => block.type === 'table');
+                if (declared === 'timeline') return hasTable ? 'timeline' : 'text';
+                if (declared === 'comparison') return hasTable ? 'comparison' : 'text';
+                if (declared === 'table') return hasTable ? 'table' : 'text';
+                if (declared === 'risk') return hasTable ? 'risk' : 'text';
+                if (declared === 'document') return 'document';
+                if (declared === 'calculation') return 'calculation';
+                if (hasTable) return 'table';
+                return 'text';
+            };
+
+            const analyze = (text, format) => {
+                const envelopeInfo = parseEnvelope(text);
+                const blocks = parseBlocks(envelopeInfo.body);
+                const mode = resolveMode(blocks, format);
+                const declared = normalizeOutputType(format && format.output_type);
+                const degraded = !!declared && ['table', 'comparison', 'timeline', 'risk'].indexOf(declared) !== -1 && !blocks.some(block => block.type === 'table');
+                return { body: envelopeInfo.body, envelope: envelopeInfo.envelope, blocks, mode, degraded };
+            };
+
+            const citedNumbers = (text) => {
+                const found = [];
+                const pattern = /\[(\d{1,2})\]/g;
+                let match;
+                while ((match = pattern.exec(String(text || ''))) !== null) {
+                    const number = parseInt(match[1], 10);
+                    if (number && found.indexOf(number) === -1) found.push(number);
+                }
+                return found;
+            };
+
+            const escapeHtml = (value) => String(value || '')
+                .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+            const inlineToHtml = (value) => {
+                let html = escapeHtml(value);
+                html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+                html = html.replace(/(^|[\s(])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+                html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
+                return html;
+            };
+
+            // Bila model tetap mengirim tabel dalam satu baris rusak, jangan tampilkan
+            // pipa markdown mentah: ubah pemisahnya menjadi titik pemisah terbaca.
+            const cleanStrayPipes = (value) => String(value || '').split('\n').map(line => {
+                const text = line.trim();
+                if (/^\|/.test(text) && pipeCount(text) >= 3) {
+                    const cells = splitTableRow(text).filter(cell => cell !== '');
+                    if (cells.length >= 2) return cells.join(' · ');
+                }
+                return line;
+            }).join('\n');
+
+            const blockToHtml = (block) => {
+                if (!block) return '';
+                if (block.type === 'heading') return '<h4 class="chat-heading">' + inlineToHtml(block.text) + '</h4>';
+                if (block.type === 'quote') return '<blockquote>' + inlineToHtml(block.text).replace(/\n/g, '<br>') + '</blockquote>';
+                if (block.type === 'divider') return '<hr class="tra-hr" />';
+                if (block.type === 'list') {
+                    const tag = block.ordered ? 'ol' : 'ul';
+                    const className = block.ordered ? 'chat-ol' : 'chat-ul';
+                    return '<' + tag + ' class="' + className + '">' + block.items.map(item => '<li>' + inlineToHtml(item) + '</li>').join('') + '</' + tag + '>';
+                }
+                if (block.type === 'table') return '';
+                return '<p>' + inlineToHtml(cleanStrayPipes(block.text || '')).replace(/\n/g, '<br>') + '</p>';
+            };
+
+            const tableToMarkdown = (table) => {
+                if (!table || !table.columns) return '';
+                return '| ' + table.columns.join(' | ') + ' |\n| ' + table.columns.map(() => '---').join(' | ') + ' |\n'
+                    + table.rows.map(row => '| ' + row.join(' | ') + ' |').join('\n');
+            };
+
+            const tableToTsv = (table) => {
+                if (!table || !table.columns) return '';
+                return [table.columns].concat(table.rows).map(row => row.join('\t')).join('\n');
+            };
+
+            const tableToHtml = (table, title) => {
+                if (!table || !table.columns) return '';
+                const head = '<tr>' + table.columns.map(cell => '<th scope="col">' + inlineToHtml(cell) + '</th>').join('') + '</tr>';
+                const body = table.rows.map(row => '<tr>' + row.map(cell => '<td>' + inlineToHtml(cell) + '</td>').join('') + '</tr>').join('');
+                return '<table><caption>' + inlineToHtml(title || 'Tabel') + '</caption><thead>' + head + '</thead><tbody>' + body + '</tbody></table>';
+            };
+
+            return {
+                TYPE_META, normalize, normalizeOutputType, typeLabel, detectIntent, formatDirective,
+                parseEnvelope, parseTable, parseBlocks, resolveMode, analyze, citedNumbers,
+                escapeHtml, inlineToHtml, blockToHtml, tableToMarkdown, tableToTsv, tableToHtml
+            };
+        })();
+        // --- TRA ENGINE:END ---
+
         const traNormalizeText = (value) => String(value || '').replace(/\r/g, '');
 
         const TRA_SECTION_DEFS = [
@@ -2951,27 +3407,356 @@ Output the complete MOU document starting directly with the title. NO conversati
             />
         );
 
-        const TraStructuredAnswer = ({ text, sourceCount, onCite }) => {
-            const parsed = traParseSections(text);
-            if (!parsed) return <TraAnswerBody html={formatMessage(text)} sourceCount={sourceCount} onCite={onCite} />;
+        // Menyalin teks ke clipboard dengan cadangan untuk browser tanpa Clipboard API.
+        const traCopyPlain = async (text) => {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                await navigator.clipboard.writeText(text);
+                return true;
+            }
+            const area = document.createElement('textarea');
+            area.value = text;
+            area.setAttribute('readonly', 'readonly');
+            area.style.position = 'fixed';
+            area.style.top = '-1000px';
+            area.style.opacity = '0';
+            document.body.appendChild(area);
+            area.select();
+            const ok = document.execCommand ? document.execCommand('copy') : false;
+            document.body.removeChild(area);
+            return !!ok;
+        };
+
+        // Mencetak hanya tabel ke jendela baru; pengguna dapat memilih "Save as PDF".
+        const traPrintTable = (table, title) => {
+            const win = window.open('', '_blank');
+            if (!win) return false;
+            const heading = TraEngine.escapeHtml(title || 'Tabel Rara AI');
+            win.document.open();
+            win.document.write('<!doctype html><html lang="id"><head><meta charset="utf-8" /><title>' + heading + '</title><style>'
+                + 'body{font-family:Georgia,"Times New Roman",serif;color:#10243d;margin:28px;}'
+                + 'h1{font-size:17px;margin:0 0 4px;}p.note{font-size:11px;color:#5b6b80;margin:0 0 14px;}'
+                + 'table{width:100%;border-collapse:collapse;font-size:11.5px;}'
+                + 'caption{caption-side:top;text-align:left;font-weight:700;font-size:13px;padding-bottom:8px;}'
+                + 'th,td{border:1px solid #8fa0b5;padding:6px 8px;text-align:left;vertical-align:top;}'
+                + 'thead th{background:#e8eef8;}'
+                + '</style></head><body><h1>' + heading + '</h1>'
+                + '<p class="note">Dibuat dengan Rara AI Pro. Sumber belum diverifikasi otomatis — periksa ke JDIH/peraturan.go.id.</p>'
+                + TraEngine.tableToHtml(table, title || 'Tabel') + '</body></html>');
+            win.document.close();
+            win.focus();
+            setTimeout(() => { try { win.print(); } catch (error) { /* pengguna dapat mencetak manual */ } }, 320);
+            return true;
+        };
+
+        const TRA_RISK_TONES = { rendah: 'low', low: 'low', sedang: 'medium', medium: 'medium', tinggi: 'high', high: 'high', kritis: 'critical', critical: 'critical', ekstrem: 'critical' };
+        const traRiskTone = (value) => TRA_RISK_TONES[String(value || '').trim().toLowerCase()] || '';
+
+        const TraTableRenderer = ({ table, variant = 'table', title, sourceCount, sources, onCite, onToast }) => {
+            const notify = onToast || (() => {});
+            const [expanded, setExpanded] = useState(false);
+            const collapsible = table.rows.length > 9;
+            const rows = collapsible && !expanded ? table.rows.slice(0, 9) : table.rows;
+            const isComparison = variant === 'comparison';
+            const isRisk = variant === 'risk';
+            // Kolom tingkat risiko dicari dari header, lalu divalidasi dari isi sel
+            // supaya badge tidak menempel pada kolom nama risiko.
+            const riskColumn = isRisk ? (() => {
+                const preferred = table.columns.findIndex(column => /tingkat|level|severity|skala|status\s*risiko/i.test(column));
+                if (preferred !== -1) return preferred;
+                let best = -1;
+                let bestCount = 0;
+                table.columns.forEach((column, index) => {
+                    const count = table.rows.filter(row => traRiskTone(row[index])).length;
+                    if (count > bestCount) { bestCount = count; best = index; }
+                });
+                return bestCount > 0 ? best : -1;
+            })() : -1;
+            const cited = TraEngine.citedNumbers(table.columns.join(' ') + ' ' + table.rows.map(row => row.join(' ')).join(' '));
+            const citedSources = cited.map(order => (sources || []).find(source => source.order === order)).filter(Boolean).slice(0, 4);
+            const tableTitle = title || (isComparison ? 'Tabel perbandingan' : isRisk ? 'Matriks risiko' : 'Tabel');
+
+            const copyTable = async () => {
+                try {
+                    const ok = await traCopyPlain(TraEngine.tableToTsv(table));
+                    notify(ok ? 'Tabel disalin — siap ditempel ke Excel atau Word.' : 'Gagal menyalin tabel.');
+                } catch (error) {
+                    notify('Gagal menyalin tabel.');
+                }
+            };
+            const exportDocx = () => {
+                if (!window.docx) { notify('Pustaka DOCX belum termuat. Coba lagi beberapa saat.'); return; }
+                downloadAsDocx(TraEngine.tableToMarkdown(table), 'Tabel_RaraAI.docx');
+                notify('Tabel diekspor ke DOCX.');
+            };
+            const exportPdf = () => {
+                if (!traPrintTable(table, tableTitle)) notify('Izinkan pop-up untuk mencetak atau menyimpan PDF.');
+            };
+
             return (
-                <div className="tra-answer">
-                    {parsed.preamble ? (
-                        <div className="tra-answer-preamble">
-                            <TraAnswerBody html={formatMessage(parsed.preamble)} sourceCount={sourceCount} onCite={onCite} />
+                <div
+                    className={'tra-tbl' + (isComparison ? ' tra-tbl--compare' : '') + (isRisk ? ' tra-tbl--risk' : '')}
+                    onClick={(event) => {
+                        const target = event.target.closest ? event.target.closest('.tra-cite[data-cite]') : null;
+                        if (!target) return;
+                        event.preventDefault();
+                        onCite(parseInt(target.getAttribute('data-cite'), 10));
+                    }}
+                >
+                    <div className="tra-tbl-bar">
+                        <span className="tra-tbl-tag">{tableTitle}</span>
+                        <div className="tra-tbl-actions">
+                            <button type="button" className="tra-tbl-btn" onClick={copyTable} title="Salin tabel (TSV)"><CopyIcon className="w-3 h-3" />Salin tabel</button>
+                            <button type="button" className="tra-tbl-btn" onClick={exportDocx} title="Ekspor tabel ke DOCX"><DownloadIcon className="w-3 h-3" />DOCX</button>
+                            <button type="button" className="tra-tbl-btn" onClick={exportPdf} title="Cetak atau simpan tabel sebagai PDF"><TraPlainIcon className="w-3 h-3" />PDF</button>
+                            {collapsible ? (
+                                <button type="button" className="tra-tbl-btn tra-tbl-btn--toggle" onClick={() => setExpanded(open => !open)}>
+                                    <ChevronDownIcon className={'w-3 h-3' + (expanded ? ' rotate-180' : '')} />
+                                    {expanded ? 'Ringkas' : 'Semua (' + table.rows.length + ')'}
+                                </button>
+                            ) : null}
+                        </div>
+                    </div>
+                    <div className="tra-tbl-scroll" tabIndex={0} role="region" aria-label={tableTitle}>
+                        <table className="tra-tbl-table">
+                            {title ? <caption>{title}</caption> : null}
+                            <thead>
+                                <tr>
+                                    {table.columns.map((column, columnIndex) => (
+                                        <th key={columnIndex} scope="col">{column}</th>
+                                    ))}
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {rows.map((row, rowIndex) => (
+                                    <tr key={rowIndex}>
+                                        {row.map((cell, cellIndex) => {
+                                            const riskTone = riskColumn !== -1 && cellIndex === riskColumn ? traRiskTone(cell) : '';
+                                            const cellHtml = traInjectCitations(TraEngine.inlineToHtml(cell), sourceCount);
+                                            const content = riskTone
+                                                ? <span className="tra-risk" data-tone={riskTone}>{cell}</span>
+                                                : <span dangerouslySetInnerHTML={{ __html: cellHtml }} />;
+                                            if (isComparison && cellIndex === 0) {
+                                                return <th key={cellIndex} scope="row" className="tra-tbl-rowhead">{content}</th>;
+                                            }
+                                            return <td key={cellIndex}>{content}</td>;
+                                        })}
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    </div>
+                    {citedSources.length > 0 ? (
+                        <div className="tra-tbl-src">
+                            <TraBookIcon className="w-3 h-3" />
+                            <span className="tra-tbl-src-label">Rujukan tabel</span>
+                            {citedSources.map(source => (
+                                <button key={source.id} type="button" className="tra-tbl-src-item" onClick={() => onCite(source.order)} title={source.title}>
+                                    [{source.order}] {source.domain || source.typeLabel}
+                                </button>
+                            ))}
+                            <span className="tra-tbl-src-note">Belum diverifikasi</span>
                         </div>
                     ) : null}
-                    {parsed.sections.map(section => (
+                </div>
+            );
+        };
+
+        const TRA_TIMELINE_ROLES = {
+            when: /tanggal|waktu|tahap|hari|date|kronolog/i,
+            what: /peristiwa|kejadian|event|langkah|tindakan|proses/i,
+            impact: /konsekuensi|akibat|implikasi|dampak|hasil/i,
+            basis: /dasar|rujukan|sumber|pasal|peraturan|legal/i
+        };
+
+        const TraTimelineRenderer = ({ table, title, sourceCount, sources, onCite, onToast }) => {
+            const mapping = {};
+            table.columns.forEach((column, index) => {
+                const role = Object.keys(TRA_TIMELINE_ROLES).find(key => TRA_TIMELINE_ROLES[key].test(column));
+                if (role && mapping[role] === undefined) mapping[role] = index;
+            });
+            const whenIndex = mapping.when !== undefined ? mapping.when : 0;
+            const whatIndex = mapping.what !== undefined ? mapping.what : 1;
+            const hasSemanticColumns = mapping.when !== undefined || mapping.what !== undefined;
+            if (!hasSemanticColumns && table.columns.length < 3) {
+                return <TraTableRenderer table={table} variant="table" title={title} sourceCount={sourceCount} sources={sources} onCite={onCite} onToast={onToast} />;
+            }
+            const cell = (value) => ({ __html: traInjectCitations(TraEngine.inlineToHtml(value), sourceCount) });
+            return (
+                <div
+                    className="tra-tl-wrap"
+                    onClick={(event) => {
+                        const target = event.target.closest ? event.target.closest('.tra-cite[data-cite]') : null;
+                        if (!target) return;
+                        event.preventDefault();
+                        onCite(parseInt(target.getAttribute('data-cite'), 10));
+                    }}
+                >
+                    <div className="tra-tbl-bar">
+                        <span className="tra-tbl-tag">{title || 'Kronologi'}</span>
+                    </div>
+                    <ol className="tra-tl">
+                        {table.rows.map((row, index) => {
+                            const extras = table.columns.map((column, columnIndex) => ({ column, value: row[columnIndex] }))
+                                .filter(item => item.column !== table.columns[whenIndex] && item.column !== table.columns[whatIndex] && item.value);
+                            return (
+                                <li key={index} className="tra-tl-item">
+                                    <span className="tra-tl-dot" aria-hidden="true" />
+                                    <div className="tra-tl-card">
+                                        <div className="tra-tl-head">
+                                            <span className="tra-tl-step">{index + 1}</span>
+                                            <span className="tra-tl-when" dangerouslySetInnerHTML={cell(row[whenIndex] || '')} />
+                                        </div>
+                                        <p className="tra-tl-what" dangerouslySetInnerHTML={cell(row[whatIndex] || '')} />
+                                        {extras.length > 0 ? (
+                                            <ul className="tra-tl-meta">
+                                                {extras.map(item => (
+                                                    <li key={item.column}>
+                                                        <span className="tra-tl-meta-label">{item.column}</span>
+                                                        <span dangerouslySetInnerHTML={cell(item.value)} />
+                                                    </li>
+                                                ))}
+                                            </ul>
+                                        ) : null}
+                                    </div>
+                                </li>
+                            );
+                        })}
+                    </ol>
+                </div>
+            );
+        };
+
+        // Pemilih renderer: berdasarkan kontrak format dari model + validasi struktur nyata.
+        const TRA_CALC_KEYS = /^(rumus|formula|perhitungan|hasil|asumsi|parameter|catatan)\b/i;
+        const traCalcClass = (label) => 'tra-calc-kv' + (/^hasil$/i.test(String(label || '').trim()) ? ' tra-calc-kv--result' : '');
+
+        const TraBlocks = ({ blocks, variant, title, sourceCount, sources, onCite, onToast }) => {
+            const nodes = [];
+            const list = blocks || [];
+            let index = 0;
+            while (index < list.length) {
+                const block = list[index];
+
+                if (block.type === 'table') {
+                    nodes.push(variant === 'timeline'
+                        ? <TraTimelineRenderer key={'tbl' + index} table={block} title={title} sourceCount={sourceCount} sources={sources} onCite={onCite} onToast={onToast} />
+                        : <TraTableRenderer key={'tbl' + index} table={block} variant={variant} title={title} sourceCount={sourceCount} sources={sources} onCite={onCite} onToast={onToast} />);
+                    index += 1;
+                    continue;
+                }
+
+                // "## Rumus" + paragraf di bawahnya ditampilkan sebagai baris perhitungan.
+                const next = list[index + 1];
+                if (variant === 'calculation' && block.type === 'heading' && TRA_CALC_KEYS.test(block.text) && next && next.type === 'paragraph') {
+                    nodes.push(
+                        <div key={'calc' + index} className={traCalcClass(block.text)}>
+                            <span className="tra-calc-key">{block.text}</span>
+                            <div className="tra-calc-val" dangerouslySetInnerHTML={{ __html: traInjectCitations(TraEngine.inlineToHtml(next.text), sourceCount) }} />
+                        </div>
+                    );
+                    index += 2;
+                    continue;
+                }
+
+                if (variant === 'calculation' && block.type === 'paragraph') {
+                    const keyValue = block.text.match(/^(rumus|formula|perhitungan|hasil|asumsi|parameter|catatan)\b\s*[:：]?\s*([\s\S]*)$/i);
+                    if (keyValue) {
+                        nodes.push(
+                            <div key={'calc' + index} className={traCalcClass(keyValue[1])}>
+                                <span className="tra-calc-key">{keyValue[1]}</span>
+                                <div className="tra-calc-val" dangerouslySetInnerHTML={{ __html: traInjectCitations(TraEngine.inlineToHtml(keyValue[2]), sourceCount) }} />
+                            </div>
+                        );
+                        index += 1;
+                        continue;
+                    }
+                }
+
+                nodes.push(<TraAnswerBody key={'blk' + index} html={TraEngine.blockToHtml(block)} sourceCount={sourceCount} onCite={onCite} />);
+                index += 1;
+            }
+            return <React.Fragment>{nodes}</React.Fragment>;
+        };
+
+        const TraStructuredAnswer = ({ message, sources, sourceCount, onCite, onToast, onModuleAction }) => {
+            const text = (message && message.text) || '';
+            const format = (message && message.format) || null;
+            const analyzed = useMemo(() => TraEngine.analyze(text, format), [text, format]);
+            const mode = analyzed.mode;
+            const sections = useMemo(() => traParseSections(analyzed.body), [analyzed.body]);
+            const tableTitle = (format && format.title) || '';
+
+            const renderBlocks = (body) => (
+                <TraBlocks
+                    blocks={TraEngine.parseBlocks(body)}
+                    variant={mode}
+                    title={tableTitle}
+                    sourceCount={sourceCount}
+                    sources={sources}
+                    onCite={onCite}
+                    onToast={onToast}
+                />
+            );
+
+            const content = sections ? (
+                <div className="tra-answer">
+                    {sections.preamble ? <div className="tra-answer-preamble">{renderBlocks(sections.preamble)}</div> : null}
+                    {sections.sections.map(section => (
                         <section key={section.key} className={'tra-sec tra-sec--' + section.key}>
                             <header className="tra-sec-head">
                                 <span className="tra-sec-icon">{TRA_SECTION_ICONS[section.key] || <TraPlainIcon className="w-4 h-4" />}</span>
                                 <h3 className="tra-sec-title">{section.label}</h3>
                             </header>
-                            <div className="tra-sec-body">
-                                <TraAnswerBody html={formatMessage(section.body)} sourceCount={sourceCount} onCite={onCite} />
-                            </div>
+                            <div className="tra-sec-body">{renderBlocks(section.body)}</div>
                         </section>
                     ))}
+                </div>
+            ) : (
+                <div className="tra-answer">{renderBlocks(analyzed.body)}</div>
+            );
+
+            const formatNote = analyzed.degraded ? (
+                <p className="tra-fmt-note">
+                    <AlertTriangleIcon className="w-3.5 h-3.5" />
+                    <span>Format {TraEngine.typeLabel(format && format.output_type)} tidak terbaca dari jawaban model, jadi isi ditampilkan sebagai teks. Coba minta ulang dengan "buatkan dalam bentuk tabel".</span>
+                </p>
+            ) : null;
+
+            if (mode === 'document') {
+                const exportDocument = () => {
+                    if (!window.docx) { if (onToast) onToast('Pustaka DOCX belum termuat. Coba lagi beberapa saat.'); return; }
+                    downloadAsDocx(analyzed.body, 'Draf_Dokumen_RaraAI.docx');
+                    if (onToast) onToast('Draf diekspor ke DOCX.');
+                };
+                return (
+                    <div className="tra-doc">
+                        <div className="tra-doc-bar">
+                            <span className="tra-doc-tag"><TraPlainIcon className="w-3.5 h-3.5" />Draf dokumen</span>
+                            <div className="tra-doc-actions">
+                                <button type="button" className="tra-tbl-btn" onClick={() => onModuleAction && onModuleAction('drafting', message)} title="Lanjutkan menyunting di modul Rara Drafting">
+                                    <PenSquareIcon className="w-3 h-3" />Buka di Rara Drafting
+                                </button>
+                                <button type="button" className="tra-tbl-btn" onClick={exportDocument} title="Unduh draf sebagai DOCX">
+                                    <DownloadIcon className="w-3 h-3" />Unduh DOCX
+                                </button>
+                            </div>
+                        </div>
+                        <div className="tra-doc-sheet">{content}</div>
+                        {formatNote}
+                    </div>
+                );
+            }
+
+            return (
+                <div className={'tra-answer-wrap tra-answer-wrap--' + mode}>
+                    {mode === 'timeline' || mode === 'risk' || mode === 'calculation' ? (
+                        <div className="tra-mode-chip">
+                            {mode === 'timeline' ? <TraHistoryIcon className="w-3.5 h-3.5" /> : mode === 'risk' ? <AlertTriangleIcon className="w-3.5 h-3.5" /> : <ListIcon className="w-3.5 h-3.5" />}
+                            <span>{mode === 'timeline' ? 'Kronologi' : mode === 'risk' ? 'Penilaian risiko' : 'Perhitungan'}</span>
+                        </div>
+                    ) : null}
+                    {content}
+                    {formatNote}
                 </div>
             );
         };
@@ -3425,9 +4210,10 @@ Output the complete MOU document starting directly with the title. NO conversati
                 return Promise.reject('Tipe file tidak didukung.');
             };
 
-            const systemInstructionForChat = baseSystemPrompt + '\n\n' + TRA_STRUCTURED_INSTRUCTION;
-
             const requestAnswer = async ({ promptText, userMessageText }) => {
+                // 1) Deteksi intent & format yang diminta SEBELUM memanggil model.
+                const formatSpec = TraEngine.detectIntent(promptText);
+                const systemInstructionForChat = baseSystemPrompt + '\n\n' + TRA_STRUCTURED_INSTRUCTION + '\n\n' + TraEngine.formatDirective(formatSpec);
                 const history = [...messages, { sender: 'user', text: promptText }].map(m => `${m.sender === 'user' ? 'User' : 'AI'}: ${m.text}`).join('\n');
                 const prompt = `TUGAS: Lanjutkan percakapan konsultasi hukum ini.\nYurisdiksi: ${jurisdiction === "ID" ? "Indonesia" : "Umum"}.\nRIWAYAT:\n${history}\n\nPERTANYAAN BARU:\n${promptText}\nOUTPUT: Jawaban relevan.`;
                 const controller = new AbortController();
@@ -3435,7 +4221,7 @@ Output the complete MOU document starting directly with the title. NO conversati
                 setStage('Memeriksa sumber hukum');
                 let grounded = null;
                 try {
-                    grounded = await askGrounded({ db, appId, userId, question: promptText, prompt, systemInstruction: systemInstructionForChat, signal: controller.signal });
+                    grounded = await askGrounded({ db, appId, userId, question: promptText, prompt, systemInstruction: systemInstructionForChat, signal: controller.signal, temperature: 0.25 });
                 } finally {
                     abortRef.current = null;
                 }
@@ -3459,6 +4245,20 @@ Output the complete MOU document starting directly with the title. NO conversati
                 } else {
                     aiText = grounded.message || groundingErrorMessage(grounded.reason);
                     aiExtra = { notice: 'grounding-unavailable' };
+                }
+                // 2) Validasi kontrak output: metadata format + struktur yang benar-benar ada.
+                if (aiExtra.notice !== 'grounding-unavailable') {
+                    const analyzed = TraEngine.analyze(aiText, formatSpec);
+                    const declared = (analyzed.envelope && analyzed.envelope.output_type) || '';
+                    const outputType = declared || formatSpec.output_type;
+                    aiExtra.format = {
+                        output_type: outputType,
+                        intent: (TraEngine.TYPE_META[outputType] || {}).intent || formatSpec.intent,
+                        label: TraEngine.typeLabel(outputType),
+                        title: (analyzed.envelope && analyzed.envelope.title) || '',
+                        requested: formatSpec.output_type
+                    };
+                    return { text: analyzed.body, extra: aiExtra, promptText: userMessageText };
                 }
                 return { text: aiText, extra: aiExtra, promptText: userMessageText };
             };
@@ -3606,6 +4406,7 @@ Output the complete MOU document starting directly with the title. NO conversati
                     await messagesRef.doc(message.id).update({
                         text: result.text,
                         grounding: (result.extra && result.extra.grounding) || firebase.firestore.FieldValue.delete(),
+                        format: (result.extra && result.extra.format) || firebase.firestore.FieldValue.delete(),
                         notice: firebase.firestore.FieldValue.delete(),
                         feedback: firebase.firestore.FieldValue.delete()
                     });
@@ -3814,9 +4615,12 @@ Output the complete MOU document starting directly with the title. NO conversati
                                                                 </div>
                                                             ) : (
                                                                 <TraStructuredAnswer
-                                                                    text={msg.text}
+                                                                    message={msg}
+                                                                    sources={traCollectSources(msg)}
                                                                     sourceCount={traCollectSources(msg).length}
                                                                     onCite={(index2) => handleCitationClick(msg, index2)}
+                                                                    onToast={showToast}
+                                                                    onModuleAction={openModule}
                                                                 />
                                                             )}
                                                             {(msg.grounding && (msg.grounding.sources || []).length > 0) ? (
