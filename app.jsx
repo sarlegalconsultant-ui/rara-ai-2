@@ -120,6 +120,297 @@
             }
             return "Maaf, semua model cadangan udah dicoba tapi gagal semua";
         }
+        // --- START: Google Search Grounding untuk sumber hukum terbaru (dengan cache 30 hari) ---
+        // Grounding hanya boleh memakai model Gemini 2.5/3 (mendukung tools.google_search).
+        // Gemma dan model lama sengaja TIDAK dipakai karena tidak mendukung grounding.
+        const GROUNDING_MODELS = [
+            'gemini-3-pro-preview',
+            'gemini-3-flash-preview',
+            'gemini-2.5-pro',
+            'gemini-2.5-flash',
+            'gemini-2.5-flash-preview-09-2025',
+            'gemini-2.5-flash-lite',
+            'gemini-2.5-flash-lite-preview-09-2025'
+        ];
+        const GROUNDING_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+        const GROUNDING_CACHE_COLLECTION = 'groundingCache';
+        const GROUNDING_META_COLLECTION = 'groundingMeta';
+        const groundingMemoryCache = new Map();
+
+        const groundingApiKey = () => {
+            const configuredKey = (typeof window !== 'undefined' && window.RARA_CONFIG && window.RARA_CONFIG.googleApiKey)
+                ? window.RARA_CONFIG.googleApiKey
+                : (typeof __google_ai_api_key !== 'undefined' ? __google_ai_api_key : '');
+            return String(configuredKey || '').trim();
+        };
+
+        const groundingCacheKey = (text) => {
+            const norm = String(text || '').toLowerCase().replace(/\s+/g, ' ').trim();
+            let h = 0x811c9dc5;
+            for (let i = 0; i < norm.length; i++) { h ^= norm.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+            return 'g' + h.toString(16) + '-' + norm.length;
+        };
+
+        const groundingDateLabel = (value) => {
+            if (!value) return '';
+            const d = value instanceof Date ? value : new Date(value);
+            if (isNaN(d.getTime())) return '';
+            return d.toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' });
+        };
+
+        // Sapaan/obrolan singkat tidak perlu memicu pencarian (hemat kuota grounding).
+        const groundingIsTrivial = (text) => {
+            const t = String(text || '').trim();
+            if (!t || t.length <= 3) return true;
+            if (t.length > 80) return false;
+            return /^(halo|hallo|hai|hi|hey|pagi|siang|sore|malam|selamat (pagi|siang|sore|malam)|terima ?kasih|makasih|thanks|thank you|ok|oke|siap|tes|test)\b[\s!.?]*$/i.test(t);
+        };
+
+        const groundingParseSources = (meta) => {
+            const chunks = (meta && meta.groundingChunks) || [];
+            const seen = {};
+            const out = [];
+            chunks.forEach((chunk) => {
+                const web = chunk && chunk.web;
+                if (!web || !web.uri) return;
+                const uri = String(web.uri).trim();
+                if (!uri || seen[uri]) return;
+                seen[uri] = true;
+                out.push({ uri: uri, title: String(web.title || uri).trim().slice(0, 180) });
+            });
+            return out;
+        };
+
+        const groundingErrorMessage = (reason, detail) => {
+            if (reason === 'billing') {
+                return 'Pencarian sumber hukum (Google Search grounding) belum aktif untuk API key Gemini ini. Biasanya ini terjadi karena billing project Google Cloud-nya belum dinyalakan, atau grounding belum diaktifkan untuk key tersebut.\n\nRara sengaja tidak menampilkan jawaban tanpa sumber. Aktifkan billing di Google AI Studio (aistudio.google.com/apikey mengarah ke project yang sama) atau Google Cloud Console, lalu kirim ulang pertanyaan ini. Data pertanyaan Anda tidak hilang — cukup tekan kirim lagi.';
+            }
+            if (reason === 'quota') {
+                return 'Kuota Google Search grounding untuk API key ini sedang habis atau dibatasi (rate limit / kuota harian). Rara tidak menampilkan jawaban tanpa sumber. Coba lagi beberapa saat lagi, atau naikkan kuota grounding di Google AI Studio → Request more quota.';
+            }
+            if (reason === 'no-key') {
+                return 'API key Gemini belum diatur, jadi pencarian sumber hukum tidak bisa dijalankan. Isi googleApiKey di config.js (contoh ada di config.example.js), lalu muat ulang halaman ini.';
+            }
+            if (reason === 'network') {
+                return 'Tidak bisa menghubungi layanan AI untuk mencari sumber hukum (masalah jaringan atau layanan sedang gangguan). Rara tidak menampilkan jawaban tanpa sumber. Periksa koneksi lalu kirim ulang pertanyaan.';
+            }
+            if (reason === 'no-models') {
+                return 'Semua model Gemini yang mendukung Google Search grounding sedang tidak bisa dipakai (kuota atau gangguan layanan). Rara tidak menampilkan jawaban tanpa sumber. Coba lagi beberapa saat lagi.';
+            }
+            return 'Pencarian sumber hukum via Google Search gagal' + (detail ? ' (' + detail + ')' : '') + '. Rara tidak menampilkan jawaban tanpa sumber. Silakan coba lagi.';
+        };
+
+        // Panggilan Gemini dengan tools.google_search, hanya untuk model Gemini 2.5/3.
+        const callGroundedAI = async (userPrompt, systemInstruction) => {
+            const finalKey = groundingApiKey();
+            if (!finalKey) return { ok: false, reason: 'no-key', message: groundingErrorMessage('no-key') };
+
+            const payload = {
+                contents: [{ parts: [{ text: 'Instruction: ' + systemInstruction + '\n\nUser: ' + userPrompt }] }],
+                tools: [{ google_search: {} }]
+            };
+            let last = { reason: 'unknown' };
+
+            for (const modelName of GROUNDING_MODELS) {
+                const apiUrl = 'https://generativelanguage.googleapis.com/v1beta/models/' + modelName + ':generateContent?key=' + finalKey;
+                try {
+                    const response = await fetch(apiUrl, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+
+                    if (response.ok) {
+                        const result = await response.json();
+                        const candidate = (result.candidates && result.candidates[0]) || null;
+                        const parts = (candidate && candidate.content && candidate.content.parts) || [];
+                        const text = parts.map(p => p && p.text ? p.text : '').filter(Boolean).join('\n').trim();
+                        const meta = (candidate && candidate.groundingMetadata) || null;
+                        if (!text) { last = { reason: 'empty-model', detail: modelName }; continue; }
+                        return {
+                            ok: true,
+                            text: text,
+                            sources: groundingParseSources(meta),
+                            searchQueries: ((meta && meta.webSearchQueries) || []).slice(0, 6),
+                            model: modelName
+                        };
+                    }
+
+                    const rawBody = await response.text();
+                    const bodyText = String(rawBody || '').slice(0, 600);
+                    const billingSignal = /billing|not enabled|not available|permission|PERMISSION_DENIED|not supported|api key not valid|API_KEY_INVALID|SERVICE_DISABLED/i.test(bodyText);
+
+                    if (response.status === 400 || response.status === 403) {
+                        if (billingSignal || response.status === 403 || /grounding/i.test(bodyText)) {
+                            return { ok: false, reason: 'billing', status: response.status, detail: bodyText };
+                        }
+                        last = { reason: 'rejected', status: response.status, detail: bodyText };
+                        continue;
+                    }
+                    if (response.status === 429) { last = { reason: 'quota', status: 429 }; continue; }
+                    if (response.status === 404) { last = { reason: 'no-models', status: 404 }; continue; }
+
+                    last = { reason: 'server', status: response.status, detail: bodyText };
+                } catch (e) {
+                    last = { reason: 'network', detail: e && e.message ? e.message : '' };
+                }
+            }
+
+            return { ok: false, reason: last.reason || 'unknown', message: groundingErrorMessage(last.reason, last.detail) };
+        };
+
+        const groundingCacheDocRef = (db, appId, userId, key) => db.collection('artifacts').doc(appId || 'default-app-id').collection('users').doc(userId).collection(GROUNDING_CACHE_COLLECTION).doc(key);
+
+        const groundingReadCache = async (db, appId, userId, key) => {
+            const memo = groundingMemoryCache.get(key);
+            if (memo && memo.expiresAtMs > Date.now()) return memo;
+            if (!db || !userId) return null;
+            try {
+                const snap = await groundingCacheDocRef(db, appId, userId, key).get();
+                if (!snap.exists) return null;
+                const data = snap.data() || {};
+                const expiresMs = new Date(data.expiresAt || 0).getTime();
+                if (!data.text || !expiresMs || expiresMs <= Date.now()) return null;
+                const entry = {
+                    text: data.text,
+                    sources: Array.isArray(data.sources) ? data.sources : [],
+                    searchQueries: Array.isArray(data.searchQueries) ? data.searchQueries : [],
+                    model: data.model || '',
+                    fetchedAt: data.fetchedAt || '',
+                    expiresAtMs: expiresMs
+                };
+                groundingMemoryCache.set(key, entry);
+                return entry;
+            } catch (e) {
+                console.warn('Cache grounding tidak terbaca (diabaikan):', e && e.message);
+                return null;
+            }
+        };
+
+        const groundingWriteCache = async (db, appId, userId, key, payload) => {
+            const now = Date.now();
+            const fetchedAt = new Date(now).toISOString();
+            const expiresAtMs = now + GROUNDING_TTL_MS;
+            groundingMemoryCache.set(key, {
+                text: payload.text,
+                sources: payload.sources || [],
+                searchQueries: payload.searchQueries || [],
+                model: payload.model || '',
+                fetchedAt: fetchedAt,
+                expiresAtMs: expiresAtMs
+            });
+            if (!db || !userId) return;
+            try {
+                await groundingCacheDocRef(db, appId, userId, key).set({
+                    question: String(payload.question || '').slice(0, 400),
+                    text: payload.text,
+                    sources: payload.sources || [],
+                    searchQueries: payload.searchQueries || [],
+                    model: payload.model || '',
+                    fetchedAt: fetchedAt,
+                    expiresAt: new Date(expiresAtMs).toISOString(),
+                    ttlDays: 30
+                });
+                await db.collection('artifacts').doc(appId || 'default-app-id').collection('users').doc(userId).collection(GROUNDING_META_COLLECTION).doc('state').set({
+                    lastFetchedAt: fetchedAt,
+                    lastModel: payload.model || '',
+                    lastQuestion: String(payload.question || '').slice(0, 160)
+                }, { merge: true });
+            } catch (e) {
+                console.warn('Cache grounding gagal disimpan (diabaikan):', e && e.message);
+            } finally {
+                if (typeof window !== 'undefined' && window.dispatchEvent) {
+                    window.dispatchEvent(new CustomEvent('rara:grounding-updated', { detail: { fetchedAt: fetchedAt, model: payload.model || '' } }));
+                }
+            }
+        };
+
+        // Alur utama: cache dulu (tanpa biaya), grounding hanya saat cache miss.
+        const askGrounded = async ({ db, appId, userId, question, prompt, systemInstruction }) => {
+            if (groundingIsTrivial(question)) return { ok: true, skipped: true };
+            const key = groundingCacheKey(question);
+            const cached = await groundingReadCache(db, appId, userId, key);
+            if (cached) {
+                return {
+                    ok: true,
+                    cached: true,
+                    text: cached.text,
+                    sources: cached.sources,
+                    searchQueries: cached.searchQueries,
+                    model: cached.model,
+                    fetchedAt: cached.fetchedAt
+                };
+            }
+            const result = await callGroundedAI(prompt, systemInstruction);
+            if (!result.ok) return result;
+            await groundingWriteCache(db, appId, userId, key, {
+                question: question,
+                text: result.text,
+                sources: result.sources,
+                searchQueries: result.searchQueries,
+                model: result.model
+            });
+            return Object.assign({}, result, { cached: false, fetchedAt: new Date().toISOString() });
+        };
+
+        const CorpusBadge = ({ db, userId, appId, className }) => {
+            const [state, setState] = useState(null);
+            useEffect(() => {
+                let alive = true;
+                if (!db || !userId) return () => { alive = false; };
+                db.collection('artifacts').doc(appId || 'default-app-id').collection('users').doc(userId).collection(GROUNDING_META_COLLECTION).doc('state').get()
+                    .then((snap) => { if (alive) setState(snap.exists ? (snap.data() || null) : null); })
+                    .catch(() => { if (alive) setState(null); });
+                const handleUpdate = (event) => {
+                    if (!alive) return;
+                    const detail = (event && event.detail) || {};
+                    setState((prev) => ({
+                        lastFetchedAt: detail.fetchedAt || (prev && prev.lastFetchedAt) || new Date().toISOString(),
+                        lastModel: detail.model || (prev && prev.lastModel) || ''
+                    }));
+                };
+                window.addEventListener('rara:grounding-updated', handleUpdate);
+                return () => { alive = false; window.removeEventListener('rara:grounding-updated', handleUpdate); };
+            }, [db, userId, appId]);
+            const label = state && state.lastFetchedAt ? groundingDateLabel(state.lastFetchedAt) : '';
+            const title = label
+                ? 'Tanggal terakhir Rara AI mengambil sumber hukum terbaru via Google Search (cache 30 hari). Model: ' + (state.lastModel || 'Gemini')
+                : 'Belum ada pencarian sumber hukum. Badge akan terisi setelah pertanyaan pertama yang memakai Google Search grounding.';
+            return (
+                <span className={'grd-corpus' + (className ? ' ' + className : '')} title={title}>
+                    <span className="grd-corpus-dot" data-on={label ? '1' : '0'}></span>
+                    {label ? 'Korpus hukum · ' + label : 'Korpus belum diperbarui'}
+                </span>
+            );
+        };
+
+        const GroundingPanel = ({ grounding }) => {
+            if (!grounding) return null;
+            const sources = grounding.sources || [];
+            const dateLabel = groundingDateLabel(grounding.fetchedAt);
+            return (
+                <div className="grd-src">
+                    <div className="grd-src-head">
+                        <span className="grd-badge" data-tone={sources.length ? 'ok' : 'warn'}>{sources.length ? 'Sumber Google Search' : 'Tanpa sumber web'}</span>
+                        <span className="grd-src-date">{(grounding.cached ? 'Dari cache · ' : 'Live · ') + (dateLabel || '—')}</span>
+                    </div>
+                    {sources.length > 0 ? (
+                        <ul className="grd-src-list">
+                            {sources.slice(0, 6).map((s, i) => (
+                                <li key={i}><a href={s.uri} target="_blank" rel="noopener noreferrer">{s.title || s.uri}</a></li>
+                            ))}
+                        </ul>
+                    ) : (
+                        <p className="grd-note">Model tidak mengembalikan sumber web untuk jawaban ini. Perlakukan sebagai bahan awal dan verifikasi ke JDIH/peraturan.go.id sebelum dipakai.</p>
+                    )}
+                    {(grounding.searchQueries || []).length > 0 && (
+                        <p className="grd-queries">Kueri: {grounding.searchQueries.slice(0, 3).join(' · ')}</p>
+                    )}
+                </div>
+            );
+        };
+        // --- END: Google Search Grounding ---
+
         const extractTextFromPdf = (file) => new Promise((resolve, reject) => {
             if (!file) return reject("File tidak ditemukan.");
             const reader = new FileReader();
@@ -2505,8 +2796,27 @@ Output the complete MOU document starting directly with the title. NO conversati
                     await messagesColRef.add({ sender: 'user', text: userMessageText, createdAt: firebase.firestore.FieldValue.serverTimestamp() });
                     const history = [...messages, { sender: 'user', text: promptText }].map(m => `${m.sender === 'user' ? 'User' : 'AI'}: ${m.text}`).join('\n');
                     const prompt = `TUGAS: Lanjutkan percakapan konsultasi hukum ini.\nYurisdiksi: ${jurisdiction === "ID" ? "Indonesia" : "Umum"}.\nRIWAYAT:\n${history}\n\nPERTANYAAN BARU:\n${promptText}\nOUTPUT: Jawaban relevan.`;
-                    const res = await callAI(prompt, baseSystemPrompt);
-                    await messagesColRef.add({ sender: 'ai', text: res, createdAt: firebase.firestore.FieldValue.serverTimestamp() });
+                    const grounded = await askGrounded({ db, appId, userId, question: promptText, prompt, systemInstruction: baseSystemPrompt });
+                    let aiText = '';
+                    let aiExtra = {};
+                    if (grounded.ok && grounded.skipped) {
+                        aiText = await callAI(prompt, baseSystemPrompt);
+                    } else if (grounded.ok) {
+                        aiText = grounded.text;
+                        aiExtra = {
+                            grounding: {
+                                sources: grounded.sources || [],
+                                searchQueries: grounded.searchQueries || [],
+                                model: grounded.model || '',
+                                fetchedAt: grounded.fetchedAt || new Date().toISOString(),
+                                cached: !!grounded.cached
+                            }
+                        };
+                    } else {
+                        aiText = grounded.message || groundingErrorMessage(grounded.reason);
+                        aiExtra = { notice: 'grounding-unavailable' };
+                    }
+                    await messagesColRef.add({ sender: 'ai', text: aiText, createdAt: firebase.firestore.FieldValue.serverTimestamp(), ...aiExtra });
                 } catch (error) {
                     console.error("Error submitting chat:", error);
                     setIsAiTyping(false); // <-- REVISI 3: Sembunyikan jika error
@@ -2553,6 +2863,7 @@ Output the complete MOU document starting directly with the title. NO conversati
                             <p className="flex items-center gap-1.5 text-[11px] text-[var(--color-text-secondary)] mt-0.5"><span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>Siap membantu</p>
                         </div>
                         <div className="flex justify-end items-center gap-2">
+                            <CorpusBadge db={db} userId={userId} appId={appId} className="grd-corpus--chat" />
                             <Label className="flex-shrink-0 hidden sm:block">Yurisdiksi</Label>
                             <Select value={jurisdiction} onValueChange={setJurisdiction} className="!h-9 !text-xs !w-auto !min-w-[138px]"><SelectItem value="ID">Indonesia</SelectItem><SelectItem value="INTL">Internasional</SelectItem></Select>
                         </div>
@@ -2577,7 +2888,15 @@ Output the complete MOU document starting directly with the title. NO conversati
                                                         <SparklesIcon className="w-4 h-4" />
                                                     </div>
                                                     <div className="min-w-0 flex-1">
-                                                        <div className="chat-output text-[var(--color-text-primary)]" dangerouslySetInnerHTML={{ __html: formatMessage(msg.text) }} />
+                                                        {msg.notice === 'grounding-unavailable' ? (
+                                                            <div className="grd-alert">
+                                                                <div className="grd-alert-head">Sumber hukum belum bisa diambil</div>
+                                                                <p className="grd-alert-body">{msg.text}</p>
+                                                            </div>
+                                                        ) : (
+                                                            <div className="chat-output text-[var(--color-text-primary)]" dangerouslySetInnerHTML={{ __html: formatMessage(msg.text) }} />
+                                                        )}
+                                                        <GroundingPanel grounding={msg.grounding} />
                                                         <div className="flex items-center gap-1 mt-3">
                                                             <span className="text-[11px] text-[var(--color-text-secondary)] mr-1">{formatTime(msg.createdAt)}</span>
                                                             {msg.text && <CopyButton textToCopy={msg.text} />}
@@ -4374,7 +4693,7 @@ FORMAT JSON:
             );
         };
 
-        const DrvReviewList = ({ reviews, loading, onOpen, onNew, stats }) => (
+        const DrvReviewList = ({ reviews, loading, onOpen, onNew, stats, corpus }) => (
             <div>
                 <div className="drv-head">
                     <div>
@@ -4382,7 +4701,7 @@ FORMAT JSON:
                         <div className="drv-title">Document Review Workspace</div>
                         <div className="drv-sub">Review kontrak berbasis AI dengan tiga panel: informasi dokumen, pembaca dokumen, dan temuan hukum per pasal.</div>
                     </div>
-                    <div className="drv-actions"><button className="drv-btn drv-btn-primary" onClick={onNew}>+ Review Baru</button></div>
+                    <div className="drv-actions">{corpus}<button className="drv-btn drv-btn-primary" onClick={onNew}>+ Review Baru</button></div>
                 </div>
                 <div className="drv-summary-strip">
                     <div className="drv-metric"><span>Total Review</span><strong>{stats.total}</strong></div>
@@ -4800,7 +5119,7 @@ FORMAT JSON:
             if (!review) {
                 return (
                     <React.Fragment>
-                        <DrvReviewList reviews={reviews} loading={loadingList} onOpen={(id) => { setActiveSessionId(id); }} onNew={() => { setNewError(''); setShowNew(true); }} stats={stats} />
+                        <DrvReviewList reviews={reviews} loading={loadingList} onOpen={(id) => { setActiveSessionId(id); }} onNew={() => { setNewError(''); setShowNew(true); }} stats={stats} corpus={<CorpusBadge db={db} userId={userId} appId={appId} />} />
                         {showNew && <DrvNewReviewModal onClose={() => setShowNew(false)} onCreate={createReview} busy={busy} error={newError} />}
                         {error && <div className="drv-toast" data-tone="error">{error}</div>}
                         {toast && <div className="drv-toast" data-tone={toast.tone}>{toast.message}</div>}
