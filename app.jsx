@@ -201,7 +201,8 @@
         };
 
         // Panggilan Gemini dengan tools.google_search, hanya untuk model Gemini 2.5/3.
-        const callGroundedAI = async (userPrompt, systemInstruction) => {
+        const callGroundedAI = async (userPrompt, systemInstruction, options) => {
+            const signal = (options && options.signal) || undefined;
             const finalKey = groundingApiKey();
             if (!finalKey) return { ok: false, reason: 'no-key', message: groundingErrorMessage('no-key') };
 
@@ -217,6 +218,7 @@
                     const response = await fetch(apiUrl, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
+                        signal: signal,
                         body: JSON.stringify(payload)
                     });
 
@@ -252,6 +254,7 @@
 
                     last = { reason: 'server', status: response.status, detail: bodyText };
                 } catch (e) {
+                    if (e && e.name === 'AbortError') return { ok: false, reason: 'aborted' };
                     last = { reason: 'network', detail: e && e.message ? e.message : '' };
                 }
             }
@@ -326,7 +329,7 @@
         };
 
         // Alur utama: cache dulu (tanpa biaya), grounding hanya saat cache miss.
-        const askGrounded = async ({ db, appId, userId, question, prompt, systemInstruction }) => {
+        const askGrounded = async ({ db, appId, userId, question, prompt, systemInstruction, signal }) => {
             if (groundingIsTrivial(question)) return { ok: true, skipped: true };
             const key = groundingCacheKey(question);
             const cached = await groundingReadCache(db, appId, userId, key);
@@ -341,7 +344,7 @@
                     fetchedAt: cached.fetchedAt
                 };
             }
-            const result = await callGroundedAI(prompt, systemInstruction);
+            const result = await callGroundedAI(prompt, systemInstruction, { signal: signal });
             if (!result.ok) return result;
             await groundingWriteCache(db, appId, userId, key, {
                 question: question,
@@ -2658,25 +2661,654 @@ Output the complete MOU document starting directly with the title. NO conversati
             );
         }
 
-        function ConsultationCard({ db, userId, activeSessionId, setActiveSessionId, initialChatData, setInitialChatData, sessions, onDeleteSession }) {
+        // --- START: Tanya Rara Workspace (Intelligent Legal Research) ---
+        // Instruksi format jawaban: dipakai HANYA di modul Tanya Rara supaya jawaban
+        // kompleks terstruktur, sedangkan pertanyaan sederhana tetap natural.
+        const TRA_STRUCTURED_INSTRUCTION = [
+            'FORMAT JAWABAN (WAJIB DIIKUTI):',
+            '- Pertanyaan konsultasi/analisis hukum yang kompleks: gunakan bagian berurutan, tiap judul pada baris sendiri dengan format "## NAMA BAGIAN": KESIMPULAN, DASAR HUKUM, ANALISIS HUKUM, IMPLIKASI HUKUM, REKOMENDASI, REFERENSI SUMBER. Sertakan hanya bagian yang relevan (minimal 3 bagian).',
+            '- Pertanyaan sederhana, sapaan, atau klarifikasi: jawab natural 2-5 kalimat TANPA struktur di atas.',
+            '- Permintaan draf dokumen/klausul: berikan drafnya langsung.',
+            '- Jangan mengarang nomor pasal, nomor/tahun peraturan, status berlaku, atau URL. Bila tidak yakin tulis "perlu verifikasi" dan jelaskan ketidakpastiannya.',
+            '- Bagian REFERENSI SUMBER memuat satu rujukan per baris, format: "Nama Peraturan Nomor X Tahun Y — Pasal Z (sumber: domain)". Hanya rujuk sumber yang benar-benar Anda gunakan.'
+        ].join('\n');
+
+        const traNormalizeText = (value) => String(value || '').replace(/\r/g, '');
+
+        const TRA_SECTION_DEFS = [
+            { key: 'kesimpulan', label: 'Kesimpulan', match: /^(kesimpulan|ringkasan|inti jawaban)\b/i },
+            { key: 'dasar', label: 'Dasar Hukum', match: /^(dasar hukum|landasan hukum)\b/i },
+            { key: 'analisis', label: 'Analisis Hukum', match: /^(analisis( hukum)?|pembahasan)\b/i },
+            { key: 'implikasi', label: 'Implikasi Hukum', match: /^(implikasi( hukum)?|dampak( hukum)?)\b/i },
+            { key: 'rekomendasi', label: 'Rekomendasi', match: /^(rekomendasi|saran( praktis)?|langkah praktis)\b/i },
+            { key: 'referensi', label: 'Referensi Sumber', match: /^(referensi( sumber)?|sumber( hukum| referensi| rujukan)?|daftar rujukan)\b/i }
+        ];
+
+        // Membersihkan penanda markdown pada baris judul: "## KESIMPULAN", "**Kesimpulan**", "1. Kesimpulan".
+        const traHeadingText = (line) => {
+            const raw = String(line || '').trim();
+            if (!raw) return '';
+            const stripped = raw
+                .replace(/^#{1,6}\s*/, '')
+                .replace(/^(\d+[.)]|[IVX]{1,4}[.)]|[-*•])\s*/, '')
+                .replace(/\*\*/g, '')
+                .replace(/^__/, '').replace(/__$/, '')
+                .replace(/^[*_]/, '').replace(/[*_]$/, '')
+                .trim();
+            return stripped.replace(/[:\s]+$/, '').trim();
+        };
+
+        // Mengurai jawaban AI menjadi bagian terstruktur. Mengembalikan null jika
+        // jawaban tidak benar-benar terstruktur (supaya jawaban ringkas tetap natural).
+        const traParseSections = (text) => {
+            const lines = traNormalizeText(text).split('\n');
+            const preamble = [];
+            const sections = [];
+            const seen = [];
+            let current = null;
+            lines.forEach((line) => {
+                const heading = traHeadingText(line);
+                const def = heading && heading.length <= 52 ? TRA_SECTION_DEFS.find(d => d.match.test(heading)) : null;
+                if (def && !seen.includes(def.key)) {
+                    current = { key: def.key, label: def.label, lines: [] };
+                    sections.push(current);
+                    seen.push(def.key);
+                    return;
+                }
+                if (current) current.lines.push(line);
+                else preamble.push(line);
+            });
+            if (sections.length < 2) return null;
+            const cleaned = sections.map(section => ({
+                key: section.key,
+                label: section.label,
+                body: section.lines.join('\n').trim()
+            })).filter(section => section.body.length > 0);
+            if (cleaned.length < 2) return null;
+            return { preamble: preamble.join('\n').trim(), sections: cleaned };
+        };
+
+        const traSourceDomain = (uri) => {
+            try { return new URL(uri).hostname.replace(/^www\./, ''); } catch (e) { return ''; }
+        };
+        const traSourceType = (uri) => {
+            const domain = traSourceDomain(uri);
+            if (!domain) return { tone: 'unknown', typeLabel: 'Tanpa tautan' };
+            if (/\.go\.id$/i.test(domain) || /^jdih/i.test(domain) || /peraturan\.go\.id|bi\.go\.id|ojk\.go\.id|kemenkeu\.go\.id/i.test(domain)) {
+                return { tone: 'official', typeLabel: 'Sumber resmi' };
+            }
+            if (/hukumonline|hukumpedia|mahkamahagung|putusan3|detik|kompas|cnnindonesia|tempo|antaranews|mediaindonesia/i.test(domain)) {
+                return { tone: 'secondary', typeLabel: 'Sumber sekunder' };
+            }
+            return { tone: 'web', typeLabel: 'Sumber web' };
+        };
+
+        // Rujukan diambil dari dua sumber nyata: hasil Google Search grounding (jika ada)
+        // dan daftar REFERENSI SUMBER yang benar-benar ditulis AI pada jawabannya.
+        const traCollectSources = (message) => {
+            if (!message) return [];
+            const grounding = message.grounding || null;
+            const list = [];
+            ((grounding && grounding.sources) || []).forEach((source, index) => {
+                const uri = source && source.uri ? source.uri : '';
+                const type = traSourceType(uri);
+                list.push({
+                    id: 'w' + (index + 1),
+                    order: index + 1,
+                    kind: 'web',
+                    title: (source && (source.title || source.uri)) || 'Sumber tanpa judul',
+                    uri: uri,
+                    domain: traSourceDomain(uri),
+                    tone: type.tone,
+                    typeLabel: type.typeLabel,
+                    verified: false,
+                    excerpt: '',
+                    meta: 'Hasil Google Search grounding'
+                });
+            });
+            const sections = traParseSections(message.text);
+            const refSection = sections && sections.sections.find(section => section.key === 'referensi');
+            if (refSection) {
+                refSection.body.split('\n').map(line => line.replace(/^\s*[-*•]\s*/, '').trim()).filter(Boolean).forEach((line, index) => {
+                    if (list.some(item => item.title.toLowerCase() === line.toLowerCase())) return;
+                    list.push({
+                        id: 'r' + (index + 1),
+                        order: list.length + 1,
+                        kind: 'citation',
+                        title: line,
+                        uri: '',
+                        domain: (line.match(/\(sumber:\s*([^)]+)\)/i) || [])[1] || '',
+                        tone: 'citation',
+                        typeLabel: 'Dirujuk AI',
+                        verified: false,
+                        excerpt: '',
+                        meta: 'Disebut pada bagian Referensi Sumber — verifikasi ke JDIH/peraturan.go.id'
+                    });
+                });
+            }
+            return list;
+        };
+
+        const traSourceToneClass = (tone) => 'tra-src-badge tra-src-badge--' + (tone || 'web');
+
+        // Menyisipkan chip sitasi [1], [2], ... hanya jika nomornya benar-benar
+        // terhubung dengan sumber pada panel kanan. Nomor di luar rentang dibiarkan
+        // sebagai teks agar tidak menciptakan rujukan palsu.
+        const traInjectCitations = (html, sourceCount) => {
+            if (!html) return html;
+            return html.replace(/\[(\d{1,2})\]/g, (match, rawNumber) => {
+                const index = parseInt(rawNumber, 10);
+                if (!index || index > sourceCount) {
+                    return '<span class="tra-cite tra-cite--off" title="Rujukan ini tidak terhubung ke sumber terverifikasi">[' + index + ']</span>';
+                }
+                return '<button type="button" class="tra-cite" data-cite="' + index + '" title="Buka sumber ' + index + ' di panel kanan">' + index + '</button>';
+            });
+        };
+
+        const traPrettifyModel = (model) => {
+            const value = String(model || '').replace(/^gemini-/, 'Gemini ').replace(/-preview/i, ' preview').replace(/[-_]/g, ' ');
+            return value ? value.replace(/\b\w/g, c => c.toUpperCase()).trim() : 'Rara AI';
+        };
+
+        // Saran lanjutan dibangun dari isi jawaban (peraturan yang disebut, topik
+        // pertanyaan, jumlah sumber) supaya kontekstual dan tidak berulang.
+        const traBuildFollowUps = (question, answerText, sources, used) => {
+            const answer = traNormalizeText(answerText);
+            const candidates = [];
+            const regulation = (answer.match(/\b(?:UU|Undang-Undang|PP|Perpres|Peraturan Presiden|Permen\w*|Peraturan Menteri\w*|POJK|Perda)\s*(?:Nomor|No\.?)?\s*\d+[^\n,.;]{0,40}/i) || [])[0];
+            const stopWords = /^(bagaimana|ketentuan|terbaru|mengenai|berapa|apakah|dalam|untuk|yang|dengan|adalah|tidak|bisa|harus|sebuah|suatu|jika|saya|kami|menurut)$/i;
+            const topic = String(question || '')
+                .replace(/[?.!,]/g, ' ')
+                .split(/\s+/)
+                .filter(word => word.length > 3 && !stopWords.test(word))
+                .slice(0, 2)
+                .join(' ');
+            if (regulation) candidates.push('Apa konsekuensi hukum jika ketentuan ' + regulation.trim() + ' tidak dipenuhi?');
+            if (topic) candidates.push('Bagaimana penerapan aturan ini pada kasus ' + topic + '?');
+            if (regulation || topic) candidates.push('Buatkan contoh klausul ' + (topic || 'terkait') + ' yang sesuai ketentuan ini.');
+            if ((sources || []).length > 0) candidates.push('Bandingkan sumber yang dirujuk dengan peraturan terbaru yang mengubahnya.');
+            candidates.push('Sebutkan dokumen dan data yang perlu saya siapkan untuk menerapkan ini.');
+            candidates.push('Ringkas jawaban ini menjadi memo satu halaman untuk manajemen.');
+            candidates.push('Buatkan contoh klausul atau checklist kepatuhannya.');
+            const unique = [];
+            candidates.forEach(item => {
+                if (unique.length >= 3) return;
+                if (used && used.has(item)) return;
+                if (unique.includes(item)) return;
+                unique.push(item);
+            });
+            return unique;
+        };
+
+        const traLoadScriptOnce = (src) => new Promise((resolve, reject) => {
+            if (typeof document === 'undefined') return reject(new Error('Tidak ada dokumen.'));
+            const existing = document.querySelector('script[data-tra-src="' + src + '"]');
+            if (existing) {
+                if (existing.getAttribute('data-loaded') === '1') return resolve();
+                existing.addEventListener('load', () => resolve());
+                existing.addEventListener('error', () => reject(new Error('Gagal memuat pustaka.')));
+                return;
+            }
+            const script = document.createElement('script');
+            script.src = src;
+            script.async = true;
+            script.setAttribute('data-tra-src', src);
+            script.onload = () => { script.setAttribute('data-loaded', '1'); resolve(); };
+            script.onerror = () => reject(new Error('Gagal memuat pustaka dari CDN.'));
+            document.head.appendChild(script);
+        });
+
+        const traExtractSpreadsheet = async (file) => {
+            await traLoadScriptOnce('https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js');
+            if (!window.XLSX) throw new Error('Pustaka XLSX tidak tersedia.');
+            const buffer = await file.arrayBuffer();
+            const workbook = window.XLSX.read(buffer, { type: 'array' });
+            return workbook.SheetNames.map(name => '--- SHEET: ' + name + ' ---\n' + window.XLSX.utils.sheet_to_csv(workbook.Sheets[name])).join('\n\n');
+        };
+
+        const traGroupSessions = (sessions) => {
+            const now = new Date();
+            const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+            const weekAgo = startOfToday - 6 * 24 * 60 * 60 * 1000;
+            const groups = [
+                { key: 'pinned', label: 'Disematkan', items: [] },
+                { key: 'today', label: 'Hari ini', items: [] },
+                { key: 'week', label: '7 hari terakhir', items: [] },
+                { key: 'older', label: 'Lebih lama', items: [] }
+            ];
+            (sessions || []).forEach(session => {
+                const millis = session.createdAt && typeof session.createdAt.toMillis === 'function' ? session.createdAt.toMillis() : 0;
+                if (session.pinned) { groups[0].items.push(session); return; }
+                if (millis >= startOfToday) groups[1].items.push(session);
+                else if (millis >= weekAgo) groups[2].items.push(session);
+                else groups[3].items.push(session);
+            });
+            return groups.filter(group => group.items.length > 0);
+        };
+
+        const TraExternalIcon = ({ className = 'w-3 h-3' }) => (
+            <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /><polyline points="15 3 21 3 21 9" /><line x1="10" y1="14" x2="21" y2="3" /></svg>
+        );
+        const TraBookIcon = ({ className = 'w-4 h-4' }) => (
+            <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" /><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" /></svg>
+        );
+        const TraBookmarkIcon = ({ className = 'w-4 h-4' }) => (
+            <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" /></svg>
+        );
+        const TraShareIcon = ({ className = 'w-4 h-4' }) => (
+            <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><circle cx="18" cy="5" r="3" /><circle cx="6" cy="12" r="3" /><circle cx="18" cy="19" r="3" /><line x1="8.59" y1="13.51" x2="15.42" y2="17.49" /><line x1="15.41" y1="6.51" x2="8.59" y2="10.49" /></svg>
+        );
+        const TraThumbsUpIcon = ({ className = 'w-4 h-4' }) => (
+            <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><path d="M7 10v12" /><path d="M15 5.88L14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88z" /></svg>
+        );
+        const TraThumbsDownIcon = ({ className = 'w-4 h-4' }) => (
+            <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><path d="M17 14V2" /><path d="M9 18.12L10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3.13 3.13 0 0 1-3-3.88z" /></svg>
+        );
+        const TraHistoryIcon = ({ className = 'w-4 h-4' }) => (
+            <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><path d="M3 3v5h5" /><path d="M3.05 13A9 9 0 1 0 6 5.3L3 8" /><polyline points="12 7 12 12 15 14" /></svg>
+        );
+        const TraStarIcon = ({ className = 'w-4 h-4', filled = false }) => (
+            <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill={filled ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" /></svg>
+        );
+        const TraPencilIcon = ({ className = 'w-4 h-4' }) => (
+            <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><path d="M12 20h9" /><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z" /></svg>
+        );
+        const TraTrashIcon = ({ className = 'w-4 h-4' }) => (
+            <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><polyline points="3 6 5 6 21 6" /><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" /><path d="M10 11v6" /><path d="M14 11v6" /><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" /></svg>
+        );
+        const TraPanelIcon = ({ className = 'w-4 h-4' }) => (
+            <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><rect x="3" y="3" width="18" height="18" rx="2" /><line x1="15" y1="3" x2="15" y2="21" /></svg>
+        );
+        const TraStopIcon = ({ className = 'w-4 h-4' }) => (
+            <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" className={className}><rect x="6" y="6" width="12" height="12" rx="2" /></svg>
+        );
+        const TraPlainIcon = ({ className = 'w-4 h-4' }) => (
+            <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><polyline points="14 2 14 8 20 8" /><line x1="8" y1="13" x2="16" y2="13" /><line x1="8" y1="17" x2="13" y2="17" /></svg>
+        );
+        const TraLoaderIcon = ({ className = 'w-4 h-4' }) => (
+            <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><line x1="12" y1="2" x2="12" y2="6" /><line x1="12" y1="18" x2="12" y2="22" /><line x1="4.93" y1="4.93" x2="7.76" y2="7.76" /><line x1="16.24" y1="16.24" x2="19.07" y2="19.07" /><line x1="2" y1="12" x2="6" y2="12" /><line x1="18" y1="12" x2="22" y2="12" /><line x1="4.93" y1="19.07" x2="7.76" y2="16.24" /><line x1="16.24" y1="7.76" x2="19.07" y2="4.93" /></svg>
+        );
+
+        const TRA_SECTION_ICONS = {
+            kesimpulan: <ScaleIcon className="w-4 h-4" />,
+            dasar: <TraBookIcon className="w-4 h-4" />,
+            analisis: <ListIcon className="w-4 h-4" />,
+            implikasi: <AlertTriangleIcon className="w-4 h-4" />,
+            rekomendasi: <CheckIcon className="w-4 h-4" />,
+            referensi: <TraPlainIcon className="w-4 h-4" />
+        };
+
+        const TraAnswerBody = ({ html, sourceCount, onCite }) => (
+            <div
+                className="tra-answer-html chat-output"
+                onClick={(event) => {
+                    const target = event.target.closest ? event.target.closest('.tra-cite[data-cite]') : null;
+                    if (!target) return;
+                    event.preventDefault();
+                    onCite(parseInt(target.getAttribute('data-cite'), 10));
+                }}
+                dangerouslySetInnerHTML={{ __html: traInjectCitations(html, sourceCount) }}
+            />
+        );
+
+        const TraStructuredAnswer = ({ text, sourceCount, onCite }) => {
+            const parsed = traParseSections(text);
+            if (!parsed) return <TraAnswerBody html={formatMessage(text)} sourceCount={sourceCount} onCite={onCite} />;
+            return (
+                <div className="tra-answer">
+                    {parsed.preamble ? (
+                        <div className="tra-answer-preamble">
+                            <TraAnswerBody html={formatMessage(parsed.preamble)} sourceCount={sourceCount} onCite={onCite} />
+                        </div>
+                    ) : null}
+                    {parsed.sections.map(section => (
+                        <section key={section.key} className={'tra-sec tra-sec--' + section.key}>
+                            <header className="tra-sec-head">
+                                <span className="tra-sec-icon">{TRA_SECTION_ICONS[section.key] || <TraPlainIcon className="w-4 h-4" />}</span>
+                                <h3 className="tra-sec-title">{section.label}</h3>
+                            </header>
+                            <div className="tra-sec-body">
+                                <TraAnswerBody html={formatMessage(section.body)} sourceCount={sourceCount} onCite={onCite} />
+                            </div>
+                        </section>
+                    ))}
+                </div>
+            );
+        };
+
+        const TraFollowUps = ({ items, onPick }) => {
+            if (!items || items.length === 0) return null;
+            return (
+                <div className="tra-follow">
+                    <div className="tra-follow-head">
+                        <SparklesIcon className="w-3.5 h-3.5" />
+                        <span>Pertanyaan lanjutan</span>
+                    </div>
+                    <div className="tra-follow-grid">
+                        {items.slice(0, 3).map((item, index) => (
+                            <button key={index} type="button" className="tra-follow-item" onClick={() => onPick(item)}>
+                                <MessagesSquareIcon className="w-4 h-4 flex-shrink-0" />
+                                <span>{item}</span>
+                            </button>
+                        ))}
+                    </div>
+                </div>
+            );
+        };
+
+        const TraActionToolbar = ({ message, sourceCount, onCopy, onSave, onRegenerate, onShare, onFeedback, onViewSources, onModuleAction, busy, copiedLabel }) => {
+            const [moreOpen, setMoreOpen] = useState(false);
+            const feedback = message.feedback || '';
+            const moduleActions = [
+                { id: 'legal-opinion', label: 'Buat Legal Opinion', hint: 'Buka modul Kompas Hukum Digital' },
+                { id: 'drafting', label: 'Buat Draft Klausul', hint: 'Buka Rara Drafting dengan pertanyaan ini' },
+                { id: 'doc-review', label: 'Buka Document Review', hint: 'Analisis dokumen terkait' },
+                { id: 'legal-memorandum', label: 'Buat Legal Memorandum', hint: 'Belum tersedia', planned: true },
+                { id: 'compare', label: 'Bandingkan Peraturan', hint: 'Belum tersedia', planned: true },
+                { id: 'verify', label: 'Verifikasi Sumber Hukum', hint: 'Belum tersedia', planned: true }
+            ];
+            return (
+                <div className="tra-toolbar">
+                    <button type="button" className="tra-tb" onClick={() => onCopy(message.text)} title="Salin jawaban">
+                        <CopyIcon className="w-3.5 h-3.5" /><span className="tra-tb-label">{copiedLabel || 'Salin'}</span>
+                    </button>
+                    <button type="button" className="tra-tb" onClick={() => onSave(message)} title="Simpan jawaban ke koleksi tersimpan">
+                        <TraBookmarkIcon className="w-3.5 h-3.5" /><span className="tra-tb-label">Simpan</span>
+                    </button>
+                    <button type="button" className="tra-tb" onClick={() => onRegenerate(message)} disabled={busy} title="Buat ulang jawaban">
+                        <RefreshCwIcon className={'w-3.5 h-3.5' + (busy ? ' animate-spin' : '')} /><span className="tra-tb-label">Regenerasi</span>
+                    </button>
+                    <button type="button" className="tra-tb" onClick={() => onViewSources(message)} title="Lihat sumber hukum">
+                        <TraBookIcon className="w-3.5 h-3.5" /><span className="tra-tb-label">Sumber{sourceCount ? ' (' + sourceCount + ')' : ''}</span>
+                    </button>
+                    <button type="button" className="tra-tb" onClick={() => onShare(message)} title="Bagikan jawaban">
+                        <TraShareIcon className="w-3.5 h-3.5" /><span className="tra-tb-label">Bagikan</span>
+                    </button>
+                    <span className="tra-tb-sep" />
+                    <button type="button" className={'tra-tb tra-tb--icon' + (feedback === 'up' ? ' is-active' : '')} onClick={() => onFeedback(message, feedback === 'up' ? '' : 'up')} title="Jawaban membantu">
+                        <TraThumbsUpIcon className="w-3.5 h-3.5" />
+                    </button>
+                    <button type="button" className={'tra-tb tra-tb--icon' + (feedback === 'down' ? ' is-active' : '')} onClick={() => onFeedback(message, feedback === 'down' ? '' : 'down')} title="Jawaban kurang membantu">
+                        <TraThumbsDownIcon className="w-3.5 h-3.5" />
+                    </button>
+                    <div className="tra-more">
+                        <button type="button" className="tra-tb tra-tb--icon" onClick={() => setMoreOpen(open => !open)} title="Aksi lain">
+                            <MoreVerticalIcon className="w-3.5 h-3.5" />
+                        </button>
+                        {moreOpen && (
+                            <div className="tra-more-menu" onMouseLeave={() => setMoreOpen(false)}>
+                                <p className="tra-more-head">Lanjutkan di modul lain</p>
+                                {moduleActions.map(action => (
+                                    <button
+                                        key={action.id}
+                                        type="button"
+                                        className="tra-more-item"
+                                        disabled={action.planned}
+                                        onClick={() => { setMoreOpen(false); if (!action.planned) onModuleAction(action.id, message); }}
+                                    >
+                                        <span className="tra-more-label">{action.label}{action.planned ? <em className="tra-soon">Segera</em> : null}</span>
+                                        <span className="tra-more-hint">{action.hint}</span>
+                                    </button>
+                                ))}
+                            </div>
+                        )}
+                    </div>
+                </div>
+            );
+        };
+
+        const TraSourceCard = ({ source, active }) => (
+            <article className={'tra-src-card' + (active ? ' is-active' : '')} id={'tra-src-' + source.id}>
+                <div className="tra-src-top">
+                    <span className={traSourceToneClass(source.tone)}>{source.typeLabel}</span>
+                    <span className={'tra-src-verif' + (source.verified ? ' is-verified' : '')}>{source.verified ? 'Terverifikasi' : 'Belum diverifikasi'}</span>
+                </div>
+                <h4 className="tra-src-title">{source.title}</h4>
+                {source.meta ? <p className="tra-src-meta">{source.meta}</p> : null}
+                <div className="tra-src-foot">
+                    <span className="tra-src-domain">{source.domain || 'tanpa tautan'}</span>
+                    {source.uri ? (
+                        <a className="tra-src-link" href={source.uri} target="_blank" rel="noopener noreferrer">Baca lengkap<TraExternalIcon /></a>
+                    ) : (
+                        <span className="tra-src-nolink">Tanpa URL</span>
+                    )}
+                </div>
+            </article>
+        );
+
+        const TraContextPanel = ({ open, tab, setTab, sources, grounding, structure, notes, noteDraft, setNoteDraft, noteWorkspace, setNoteWorkspace, onSaveNote, onDeleteNote, onOpenNote, onClose, onCollapse }) => {
+            const workspaces = ['Umum', 'Korporat', 'Ketenagakerjaan', 'Perizinan', 'Kontrak', 'Litigasi'];
+            const [noteFilter, setNoteFilter] = useState('Semua');
+            const visibleNotes = notes.filter(note => noteFilter === 'Semua' || (note.workspace || 'Umum') === noteFilter);
+            return (
+                <aside className={'tra-panel' + (open ? ' is-open' : '')} aria-hidden={!open}>
+                    <div className="tra-panel-head">
+                        <div className="tra-panel-tabs">
+                            <button type="button" className={'tra-panel-tab' + (tab === 'sources' ? ' is-active' : '')} onClick={() => setTab('sources')}>
+                                <TraBookIcon className="w-4 h-4" />Sumber Hukum
+                            </button>
+                            <button type="button" className={'tra-panel-tab' + (tab === 'notes' ? ' is-active' : '')} onClick={() => setTab('notes')}>
+                                <TraPencilIcon className="w-4 h-4" />Catatan
+                            </button>
+                        </div>
+                        <div className="tra-panel-actions">
+                            <button type="button" className="tra-icon-btn tra-panel-collapse" onClick={onCollapse} title="Ciutkan panel">
+                                <ChevronDownIcon className="w-4 h-4 rotate-[-90deg]" />
+                            </button>
+                            <button type="button" className="tra-icon-btn tra-panel-close" onClick={onClose} title="Tutup panel">
+                                <XIcon className="w-4 h-4" />
+                            </button>
+                        </div>
+                    </div>
+                    <div className="tra-panel-body">
+                        {tab === 'sources' ? (
+                            <React.Fragment>
+                                <div className="tra-panel-section">
+                                    <div className="tra-panel-section-head">
+                                        <span>Sumber yang dirujuk</span>
+                                        <span className="tra-count">{sources.length}</span>
+                                    </div>
+                                    {sources.length > 0 ? (
+                                        <div className="tra-src-list">
+                                            {sources.map(source => <TraSourceCard key={source.id} source={source} active={false} />)}
+                                        </div>
+                                    ) : (
+                                        <div className="tra-empty">
+                                            <TraBookIcon className="w-5 h-5" />
+                                            <p><strong>Belum ada sumber hukum untuk jawaban ini.</strong></p>
+                                            <p>Rara hanya menampilkan sumber yang benar-benar diambil atau dirujuk. Bila panel ini kosong, jawaban belum memiliki rujukan yang bisa dilacak — verifikasi ke JDIH atau peraturan.go.id sebelum dipakai.</p>
+                                        </div>
+                                    )}
+                                </div>
+                                {grounding ? (
+                                    <div className="tra-panel-section">
+                                        <div className="tra-panel-section-head"><span>Status pengambilan</span></div>
+                                        <ul className="tra-meta-list">
+                                            <li><span>Model</span><strong>{traPrettifyModel(grounding.model)}</strong></li>
+                                            <li><span>Sumber data</span><strong>{grounding.cached ? 'Cache 30 hari' : 'Google Search (live)'}</strong></li>
+                                            <li><span>Diambil</span><strong>{groundingDateLabel(grounding.fetchedAt) || '—'}</strong></li>
+                                            <li><span>Kueri</span><strong>{(grounding.searchQueries || []).slice(0, 2).join(' · ') || '—'}</strong></li>
+                                        </ul>
+                                    </div>
+                                ) : null}
+                                {structure && structure.length > 0 ? (
+                                    <div className="tra-panel-section">
+                                        <div className="tra-panel-section-head"><span>Struktur jawaban</span></div>
+                                        <ul className="tra-structure-list">
+                                            {structure.map(section => <li key={section.key}>{section.label}</li>)}
+                                        </ul>
+                                    </div>
+                                ) : null}
+                                <p className="tra-panel-disclaimer">Sumber resmi pemerintah diprioritaskan. Status verifikasi ditandai "Belum diverifikasi" sampai reviewer hukum memeriksa ke sumber resmi.</p>
+                            </React.Fragment>
+                        ) : (
+                            <React.Fragment>
+                                <div className="tra-note-form">
+                                    <textarea
+                                        value={noteDraft}
+                                        onChange={(event) => setNoteDraft(event.target.value)}
+                                        placeholder="Tulis catatan hukum, pasal penting, atau tindak lanjut..."
+                                        rows={3}
+                                        className="tra-note-input"
+                                    />
+                                    <div className="tra-note-actions">
+                                        <Select value={noteWorkspace} onValueChange={setNoteWorkspace} className="!h-8 !text-[11px] !w-auto !min-w-[128px]">
+                                            {workspaces.map(item => <SelectItem key={item} value={item}>{item}</SelectItem>)}
+                                        </Select>
+                                        <Button type="button" onClick={onSaveNote} disabled={!noteDraft.trim()} className="!h-8 !text-[11.5px] !px-3">Simpan catatan</Button>
+                                    </div>
+                                </div>
+                                <div className="tra-note-filter">
+                                    {['Semua'].concat(workspaces).map(item => (
+                                        <button key={item} type="button" className={'tra-chip' + (noteFilter === item ? ' is-active' : '')} onClick={() => setNoteFilter(item)}>{item}</button>
+                                    ))}
+                                </div>
+                                {visibleNotes.length > 0 ? (
+                                    <ul className="tra-note-list">
+                                        {visibleNotes.map(note => (
+                                            <li key={note.id} className="tra-note-item">
+                                                <div className="tra-note-top">
+                                                    <span className="tra-note-ws">{note.workspace || 'Umum'}</span>
+                                                    <span className="tra-note-date">{note.createdAt && note.createdAt.toDate ? formatDate(note.createdAt) : 'Baru'}</span>
+                                                </div>
+                                                <p className="tra-note-text">{note.text}</p>
+                                                <div className="tra-note-foot">
+                                                    {note.sessionId ? <button type="button" className="tra-link-btn" onClick={() => onOpenNote(note)}>Buka percakapan</button> : <span />}
+                                                    <button type="button" className="tra-link-btn tra-link-btn--danger" onClick={() => onDeleteNote(note)}>Hapus</button>
+                                                </div>
+                                            </li>
+                                        ))}
+                                    </ul>
+                                ) : (
+                                    <div className="tra-empty">
+                                        <TraPencilIcon className="w-5 h-5" />
+                                        <p><strong>Belum ada catatan.</strong></p>
+                                        <p>Simpan pasal penting atau kesimpulan diskusi di sini. Catatan tersimpan di akun Anda dan bisa dibuka kapan saja.</p>
+                                    </div>
+                                )}
+                            </React.Fragment>
+                        )}
+                    </div>
+                </aside>
+            );
+        };
+
+        const TraHistoryPanel = ({ open, onClose, sessions, activeSessionId, onSelect, onNew, onDelete, onRename, onTogglePin }) => {
+            const [query, setQuery] = useState('');
+            const [renameId, setRenameId] = useState(null);
+            const [renameValue, setRenameValue] = useState('');
+            const filtered = (sessions || []).filter(session => {
+                if (!query.trim()) return true;
+                return String(session.title || '').toLowerCase().includes(query.trim().toLowerCase());
+            });
+            const groups = traGroupSessions(filtered);
+            return (
+                <React.Fragment>
+                    {open ? <div className="tra-drawer-backdrop" onClick={onClose} /> : null}
+                    <div className={'tra-drawer' + (open ? ' is-open' : '')} aria-hidden={!open}>
+                        <div className="tra-drawer-head">
+                            <span>Riwayat konsultasi</span>
+                            <button type="button" className="tra-icon-btn" onClick={onClose} title="Tutup"><XIcon className="w-4 h-4" /></button>
+                        </div>
+                        <button type="button" className="tra-new-chat" onClick={() => { onNew(); onClose(); }}>
+                            <PlusCircleIcon className="w-4 h-4" />Percakapan baru
+                        </button>
+                        <div className="tra-drawer-search">
+                            <SearchIcon className="w-4 h-4" />
+                            <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Cari percakapan..." />
+                        </div>
+                        <div className="tra-drawer-body">
+                            {groups.length === 0 ? (
+                                <p className="tra-drawer-empty">Belum ada percakapan{query ? ' yang cocok' : ''}.</p>
+                            ) : groups.map(group => (
+                                <div key={group.key} className="tra-drawer-group">
+                                    <p className="tra-drawer-group-label">{group.label}</p>
+                                    {group.items.map(session => (
+                                        <div key={session.id} className={'tra-drawer-item' + (session.id === activeSessionId ? ' is-active' : '')}>
+                                            {renameId === session.id ? (
+                                                <form
+                                                    className="tra-rename-form"
+                                                    onSubmit={(event) => { event.preventDefault(); onRename(session, renameValue); setRenameId(null); }}
+                                                >
+                                                    <input autoFocus value={renameValue} onChange={(event) => setRenameValue(event.target.value)} />
+                                                    <button type="submit" className="tra-link-btn">Simpan</button>
+                                                    <button type="button" className="tra-link-btn" onClick={() => setRenameId(null)}>Batal</button>
+                                                </form>
+                                            ) : (
+                                                <React.Fragment>
+                                                    <button type="button" className="tra-drawer-item-main" onClick={() => { onSelect(session.id); onClose(); }}>
+                                                        <MessagesSquareIcon className="w-3.5 h-3.5 flex-shrink-0" />
+                                                        <span className="tra-drawer-item-title">{session.title || 'Percakapan'}</span>
+                                                    </button>
+                                                    <div className="tra-drawer-item-actions">
+                                                        <button type="button" className="tra-icon-btn tra-icon-btn--xs" onClick={() => onTogglePin(session)} title={session.pinned ? 'Lepas sematan' : 'Sematkan'}>
+                                                            <TraStarIcon className={'w-3.5 h-3.5' + (session.pinned ? ' text-[#F5A524]' : '')} filled={!!session.pinned} />
+                                                        </button>
+                                                        <button type="button" className="tra-icon-btn tra-icon-btn--xs" onClick={() => { setRenameId(session.id); setRenameValue(session.title || ''); }} title="Ubah judul">
+                                                            <TraPencilIcon className="w-3.5 h-3.5" />
+                                                        </button>
+                                                        <button type="button" className="tra-icon-btn tra-icon-btn--xs" onClick={() => onDelete(session)} title="Hapus">
+                                                            <TraTrashIcon className="w-3.5 h-3.5" />
+                                                        </button>
+                                                    </div>
+                                                </React.Fragment>
+                                            )}
+                                        </div>
+                                    ))}
+                                </div>
+                            ))}
+                        </div>
+                    </div>
+                </React.Fragment>
+            );
+        };
+
+        function ConsultationCard({ db, userId, activeSessionId, setActiveSessionId, initialChatData, setInitialChatData, sessions, onDeleteSession, setActiveTab }) {
             const [messages, setMessages] = useState([]);
             const [input, setInput] = useState("");
             const [attachment, setAttachment] = useState(null);
             const [jurisdiction, setJurisdiction] = useState("ID");
             const [loading, setLoading] = useState(false);
-            const [isAiTyping, setIsAiTyping] = useState(false); // <-- REVISI 3: State baru untuk indikator mengetik
+            const [isAiTyping, setIsAiTyping] = useState(false);
+            const [stage, setStage] = useState("");
+            const [extracting, setExtracting] = useState(false);
+            const [panelOpen, setPanelOpen] = useState(false);
+            const [panelTab, setPanelTab] = useState('sources');
+            const [panelMessageId, setPanelMessageId] = useState(null);
+            const [historyOpen, setHistoryOpen] = useState(false);
+            const [notes, setNotes] = useState([]);
+            const [noteDraft, setNoteDraft] = useState('');
+            const [noteWorkspace, setNoteWorkspace] = useState('Umum');
+            const [toast, setToast] = useState('');
+            const [copiedId, setCopiedId] = useState('');
+            const [regeneratingId, setRegeneratingId] = useState('');
             const [isMobile, setIsMobile] = useState(window.innerWidth < 768);
-            const [isHistoryDropdownOpen, setIsHistoryDropdownOpen] = useState(false);
             const chatContainerRef = useRef(null);
             const textareaRef = useRef(null);
             const fileInputRef = useRef(null);
+            const abortRef = useRef(null);
+            const usedFollowUpsRef = useRef(new Set());
+            const toastTimerRef = useRef(null);
             const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
 
             const isNewChat = !activeSessionId;
+            const messagesRef = useMemo(() => {
+                if (!db || !userId || !activeSessionId) return null;
+                return db.collection('artifacts').doc(appId).collection('users').doc(userId).collection('consultations').doc(activeSessionId).collection('messages');
+            }, [db, userId, activeSessionId, appId]);
+
+            const showToast = useCallback((text) => {
+                setToast(text);
+                if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+                toastTimerRef.current = setTimeout(() => setToast(''), 2600);
+            }, []);
+
+            useEffect(() => () => { if (toastTimerRef.current) clearTimeout(toastTimerRef.current); }, []);
 
             useEffect(() => {
                 const handleResize = () => setIsMobile(window.innerWidth < 768);
                 window.addEventListener('resize', handleResize);
+                if (window.innerWidth >= 1280) setPanelOpen(true);
                 return () => window.removeEventListener('resize', handleResize);
             }, []);
 
@@ -2697,51 +3329,85 @@ Output the complete MOU document starting directly with the title. NO conversati
                 const q = messagesColRef.orderBy("createdAt");
                 const unsubscribe = q.onSnapshot((snapshot) => {
                     const fetchedMessages = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-
-                    // --- REVISI 3: Logika untuk menyembunyikan indikator ---
-                    // Jika pesan terbaru dari AI, sembunyikan indikator "mengetik"
                     if (fetchedMessages.length > 0 && fetchedMessages[fetchedMessages.length - 1].sender === 'ai') {
                         setIsAiTyping(false);
+                        setStage('');
                     }
-                    // --- Akhir Revisi 3 ---
-
                     setMessages(fetchedMessages);
                 }, console.error);
                 return () => unsubscribe();
             }, [db, userId, activeSessionId, appId]);
 
-            useEffect(() => { if (chatContainerRef.current) chatContainerRef.current.scrollTop = chatContainerRef.current.scrollHeight; }, [messages]);
+            useEffect(() => { if (chatContainerRef.current) chatContainerRef.current.scrollTop = chatContainerRef.current.scrollHeight; }, [messages, stage]);
 
             useEffect(() => {
                 const textarea = textareaRef.current;
                 if (textarea) {
                     textarea.style.height = 'auto';
                     const scrollHeight = textarea.scrollHeight;
-                    const maxHeight = 160;
+                    const maxHeight = 180;
                     textarea.style.height = `${Math.min(scrollHeight, maxHeight)}px`;
                     textarea.style.overflowY = scrollHeight > maxHeight ? 'auto' : 'hidden';
                 }
             }, [input]);
 
-            const handleAttachmentChange = (e) => {
-                const file = e.target.files[0];
-                if (file && ['application/pdf', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'].includes(file.type)) {
-                    setAttachment(file);
-                } else if (file) {
-                    alert("Tipe file tidak valid. Harap unggah .docx atau .pdf.");
+            useEffect(() => {
+                if (!db || !userId) return;
+                const notesRef = db.collection('artifacts').doc(appId).collection('users').doc(userId).collection('consultNotes').orderBy('createdAt', 'desc').limit(60);
+                const unsubscribe = notesRef.onSnapshot(snapshot => {
+                    setNotes(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+                }, (error) => console.warn('Catatan tidak terbaca:', error && error.message));
+                return () => unsubscribe();
+            }, [db, userId, appId]);
+
+            const lastAiMessage = useMemo(() => {
+                const aiMessages = messages.filter(message => message.sender === 'ai');
+                return aiMessages.length ? aiMessages[aiMessages.length - 1] : null;
+            }, [messages]);
+
+            const panelMessage = useMemo(() => {
+                if (panelMessageId) {
+                    const found = messages.find(message => message.id === panelMessageId);
+                    if (found) return found;
                 }
-                e.target.value = null; // Allow re-selecting the same file
+                return lastAiMessage;
+            }, [messages, panelMessageId, lastAiMessage]);
+
+            const panelSources = useMemo(() => traCollectSources(panelMessage), [panelMessage]);
+            const panelStructure = useMemo(() => {
+                const parsed = traParseSections(panelMessage && panelMessage.text);
+                return parsed ? parsed.sections : [];
+            }, [panelMessage]);
+
+            const lastQuestionFor = (messageIndex) => {
+                for (let i = messageIndex - 1; i >= 0; i -= 1) {
+                    if (messages[i].sender === 'user') return messages[i].text;
+                }
+                return '';
             };
 
-            const removeAttachment = () => {
-                setAttachment(null);
+            const handleAttachmentChange = (event) => {
+                const file = event.target.files[0];
+                event.target.value = null;
+                if (!file) return;
+                const name = String(file.name || '').toLowerCase();
+                const isPdf = file.type === 'application/pdf' || name.endsWith('.pdf');
+                const isDocx = file.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' || name.endsWith('.docx');
+                const isXlsx = /spreadsheetml/.test(file.type) || name.endsWith('.xlsx') || name.endsWith('.xls');
+                if (isPdf || isDocx || isXlsx) {
+                    setAttachment(file);
+                    return;
+                }
+                showToast('Format tidak didukung. Gunakan PDF, DOCX, atau XLSX.');
             };
+
+            const removeAttachment = () => setAttachment(null);
 
             const extractText = async (fileToProcess) => {
-                if (fileToProcess.type === 'application/pdf') {
-                    return extractTextFromPdf(fileToProcess);
-                }
-                if (fileToProcess.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {
+                const name = String(fileToProcess.name || '').toLowerCase();
+                if (fileToProcess.type === 'application/pdf' || name.endsWith('.pdf')) return extractTextFromPdf(fileToProcess);
+                if (/spreadsheetml/.test(fileToProcess.type) || name.endsWith('.xlsx') || name.endsWith('.xls')) return traExtractSpreadsheet(fileToProcess);
+                if (fileToProcess.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' || name.endsWith('.docx')) {
                     return new Promise((resolve, reject) => {
                         const reader = new FileReader();
                         reader.onload = async (event) => {
@@ -2759,27 +3425,72 @@ Output the complete MOU document starting directly with the title. NO conversati
                 return Promise.reject('Tipe file tidak didukung.');
             };
 
-            const handleSubmit = async (e) => {
-                if (e) e.preventDefault();
-                if ((!input.trim() && !attachment) || loading || !db || !userId) return;
+            const systemInstructionForChat = baseSystemPrompt + '\n\n' + TRA_STRUCTURED_INSTRUCTION;
 
-                setLoading(true); // <-- REVISI 3: Tetap gunakan loading untuk menonaktifkan input
-                setIsAiTyping(true); // <-- REVISI 3: Tampilkan indikator "mengetik"
-                let userMessageText = input;
-                let promptText = input;
+            const requestAnswer = async ({ promptText, userMessageText }) => {
+                const history = [...messages, { sender: 'user', text: promptText }].map(m => `${m.sender === 'user' ? 'User' : 'AI'}: ${m.text}`).join('\n');
+                const prompt = `TUGAS: Lanjutkan percakapan konsultasi hukum ini.\nYurisdiksi: ${jurisdiction === "ID" ? "Indonesia" : "Umum"}.\nRIWAYAT:\n${history}\n\nPERTANYAAN BARU:\n${promptText}\nOUTPUT: Jawaban relevan.`;
+                const controller = new AbortController();
+                abortRef.current = controller;
+                setStage('Memeriksa sumber hukum');
+                let grounded = null;
+                try {
+                    grounded = await askGrounded({ db, appId, userId, question: promptText, prompt, systemInstruction: systemInstructionForChat, signal: controller.signal });
+                } finally {
+                    abortRef.current = null;
+                }
+                if (!grounded.ok && grounded.reason === 'aborted') return { aborted: true };
+                setStage('Menyusun jawaban');
+                let aiText = '';
+                let aiExtra = {};
+                if (grounded.ok && grounded.skipped) {
+                    aiText = await callAI(prompt, systemInstructionForChat);
+                } else if (grounded.ok) {
+                    aiText = grounded.text;
+                    aiExtra = {
+                        grounding: {
+                            sources: grounded.sources || [],
+                            searchQueries: grounded.searchQueries || [],
+                            model: grounded.model || '',
+                            fetchedAt: grounded.fetchedAt || new Date().toISOString(),
+                            cached: !!grounded.cached
+                        }
+                    };
+                } else {
+                    aiText = grounded.message || groundingErrorMessage(grounded.reason);
+                    aiExtra = { notice: 'grounding-unavailable' };
+                }
+                return { text: aiText, extra: aiExtra, promptText: userMessageText };
+            };
+
+            const handleSubmit = async (event, overrideText) => {
+                if (event && event.preventDefault) event.preventDefault();
+                const rawInput = typeof overrideText === 'string' ? overrideText : input;
+                if ((!rawInput.trim() && !attachment) || loading || !db || !userId) return;
+
+                setLoading(true);
+                setIsAiTyping(true);
+                setStage('Menyiapkan pertanyaan');
+                let userMessageText = rawInput;
+                let promptText = rawInput;
 
                 if (attachment) {
+                    setExtracting(true);
                     try {
                         const extractedText = await extractText(attachment);
                         const displayFilename = attachment.name;
-                        userMessageText = `(Terlampir: ${displayFilename})\n\n${input || ''}`;
-                        promptText = `Konteks dari dokumen ${displayFilename}: \n\n--- KONTEN DOKUMEN ---\n${extractedText}\n\n--- PERTANYAAN ---\n${input || '(Tidak ada pertanyaan tambahan)'}`;
+                        userMessageText = `(Terlampir: ${displayFilename})\n\n${rawInput || ''}`;
+                        promptText = `Konteks dari dokumen ${displayFilename}: \n\n--- KONTEN DOKUMEN ---\n${extractedText}\n\n--- PERTANYAAN ---\n${rawInput || '(Tidak ada pertanyaan tambahan)'}`;
                     } catch (err) {
                         console.error("Gagal mengekstrak teks dari lampiran:", err);
-                        alert(`Gagal memproses lampiran: ${err}`);
+                        showToast(`Gagal memproses lampiran: ${err}`);
+                        setExtracting(false);
+                        setIsAiTyping(false);
+                        setStage('');
                         setLoading(false);
                         return;
                     }
+                    setExtracting(false);
                 }
 
                 setInput("");
@@ -2788,166 +3499,441 @@ Output the complete MOU document starting directly with the title. NO conversati
                 let currentChatId = activeSessionId;
                 try {
                     if (!currentChatId) {
-                        const newSessionDoc = await db.collection('artifacts').doc(appId).collection('users').doc(userId).collection('consultations').add({ title: userMessageText.substring(0, 40) + '...', createdAt: firebase.firestore.FieldValue.serverTimestamp() });
+                        const newSessionDoc = await db.collection('artifacts').doc(appId).collection('users').doc(userId).collection('consultations').add({ title: userMessageText.substring(0, 60), createdAt: firebase.firestore.FieldValue.serverTimestamp(), pinned: false });
                         currentChatId = newSessionDoc.id;
                         setActiveSessionId(currentChatId);
                     }
                     const messagesColRef = db.collection('artifacts').doc(appId).collection('users').doc(userId).collection('consultations').doc(currentChatId).collection('messages');
                     await messagesColRef.add({ sender: 'user', text: userMessageText, createdAt: firebase.firestore.FieldValue.serverTimestamp() });
-                    const history = [...messages, { sender: 'user', text: promptText }].map(m => `${m.sender === 'user' ? 'User' : 'AI'}: ${m.text}`).join('\n');
-                    const prompt = `TUGAS: Lanjutkan percakapan konsultasi hukum ini.\nYurisdiksi: ${jurisdiction === "ID" ? "Indonesia" : "Umum"}.\nRIWAYAT:\n${history}\n\nPERTANYAAN BARU:\n${promptText}\nOUTPUT: Jawaban relevan.`;
-                    const grounded = await askGrounded({ db, appId, userId, question: promptText, prompt, systemInstruction: baseSystemPrompt });
-                    let aiText = '';
-                    let aiExtra = {};
-                    if (grounded.ok && grounded.skipped) {
-                        aiText = await callAI(prompt, baseSystemPrompt);
-                    } else if (grounded.ok) {
-                        aiText = grounded.text;
-                        aiExtra = {
-                            grounding: {
-                                sources: grounded.sources || [],
-                                searchQueries: grounded.searchQueries || [],
-                                model: grounded.model || '',
-                                fetchedAt: grounded.fetchedAt || new Date().toISOString(),
-                                cached: !!grounded.cached
-                            }
-                        };
-                    } else {
-                        aiText = grounded.message || groundingErrorMessage(grounded.reason);
-                        aiExtra = { notice: 'grounding-unavailable' };
+                    const result = await requestAnswer({ promptText, userMessageText });
+                    if (result && result.aborted) {
+                        setStage('');
+                        setIsAiTyping(false);
+                        showToast('Jawaban dihentikan.');
+                        return;
                     }
-                    await messagesColRef.add({ sender: 'ai', text: aiText, createdAt: firebase.firestore.FieldValue.serverTimestamp(), ...aiExtra });
+                    await messagesColRef.add({ sender: 'ai', text: result.text, createdAt: firebase.firestore.FieldValue.serverTimestamp(), ...result.extra });
                 } catch (error) {
                     console.error("Error submitting chat:", error);
-                    setIsAiTyping(false); // <-- REVISI 3: Sembunyikan jika error
+                    setIsAiTyping(false);
+                    setStage('');
                 } finally {
-                    setLoading(false); // <-- REVISI 3: Aktifkan kembali input
-                    // JANGAN set isAiTyping(false) di sini. Biarkan onSnapshot yang mengaturnya.
+                    setLoading(false);
+                    setRegeneratingId('');
                 }
             };
 
-            const handleKeyDown = (e) => { if (!isMobile && e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleSubmit(); } };
+            const handleKeyDown = (event) => {
+                if (event.key === 'Enter' && !event.shiftKey && !isMobile) {
+                    event.preventDefault();
+                    handleSubmit();
+                }
+            };
+
+            const handleStop = () => {
+                if (abortRef.current) {
+                    abortRef.current.abort();
+                    abortRef.current = null;
+                }
+                setLoading(false);
+                setIsAiTyping(false);
+                setStage('');
+            };
+
+            const copyText = async (text, id) => {
+                if (!text) return;
+                try {
+                    await navigator.clipboard.writeText(text);
+                    if (id) { setCopiedId(id); setTimeout(() => setCopiedId(''), 1800); }
+                    showToast('Jawaban disalin.');
+                } catch (error) {
+                    showToast('Gagal menyalin. Blok teks lalu salin manual.');
+                }
+            };
+
+            const saveAnswer = async (message) => {
+                if (!db || !userId) return;
+                try {
+                    await db.collection('artifacts').doc(appId).collection('users').doc(userId).collection('consultSavedAnswers').add({
+                        text: message.text,
+                        sessionId: activeSessionId || null,
+                        module: 'consult',
+                        model: (message.grounding && message.grounding.model) || '',
+                        sourceCount: traCollectSources(message).length,
+                        createdAt: firebase.firestore.FieldValue.serverTimestamp()
+                    });
+                    showToast('Jawaban disimpan ke daftar tersimpan.');
+                } catch (error) {
+                    showToast('Gagal menyimpan jawaban.');
+                }
+            };
+
+            const shareAnswer = async (message) => {
+                const text = String(message.text || '').slice(0, 1800);
+                if (navigator.share) {
+                    try {
+                        await navigator.share({ title: 'Rara AI — Tanya Rara', text });
+                        return;
+                    } catch (error) {
+                        if (error && error.name === 'AbortError') return;
+                    }
+                }
+                copyText(text, message.id);
+            };
+
+            const sendFeedback = async (message, value) => {
+                if (!messagesRef || !message.id) return;
+                try {
+                    await messagesRef.doc(message.id).update({ feedback: value || firebase.firestore.FieldValue.delete() });
+                    showToast(value ? 'Terima kasih atas masukannya.' : 'Umpan balik dihapus.');
+                } catch (error) {
+                    showToast('Umpan balik gagal disimpan.');
+                }
+            };
+
+            const regenerate = async (message) => {
+                if (loading || !db || !userId || !messagesRef) return;
+                const index = messages.findIndex(item => item.id === message.id);
+                const question = lastQuestionFor(index < 0 ? messages.length : index);
+                if (!question) { showToast('Pertanyaan asal tidak ditemukan.'); return; }
+                setLoading(true);
+                setRegeneratingId(message.id);
+                setIsAiTyping(true);
+                setStage('Memeriksa sumber hukum');
+                try {
+                    const result = await requestAnswer({ promptText: question, userMessageText: question });
+                    if (result && result.aborted) { showToast('Regenerasi dihentikan.'); return; }
+                    await messagesRef.doc(message.id).update({
+                        text: result.text,
+                        grounding: (result.extra && result.extra.grounding) || firebase.firestore.FieldValue.delete(),
+                        notice: firebase.firestore.FieldValue.delete(),
+                        feedback: firebase.firestore.FieldValue.delete()
+                    });
+                    setPanelMessageId(null);
+                    showToast('Jawaban diperbarui.');
+                } catch (error) {
+                    showToast('Gagal membuat ulang jawaban.');
+                } finally {
+                    setLoading(false);
+                    setRegeneratingId('');
+                    setIsAiTyping(false);
+                    setStage('');
+                }
+            };
+
+            const openSources = (message, tab) => {
+                setPanelMessageId(message && message.id ? message.id : null);
+                setPanelTab(tab || 'sources');
+                setPanelOpen(true);
+            };
+
+            const handleCitationClick = (message, index) => {
+                setPanelMessageId(message && message.id ? message.id : null);
+                setPanelTab('sources');
+                setPanelOpen(true);
+                setTimeout(() => {
+                    const node = document.getElementById('tra-src-w' + index);
+                    if (node && node.scrollIntoView) node.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+                }, 60);
+            };
+
+            const saveNote = async (textOverride) => {
+                const text = String(textOverride || noteDraft || '').trim();
+                if (!text || !db || !userId) return;
+                try {
+                    await db.collection('artifacts').doc(appId).collection('users').doc(userId).collection('consultNotes').add({
+                        text: text.slice(0, 4000),
+                        workspace: noteWorkspace || 'Umum',
+                        sessionId: activeSessionId || null,
+                        module: 'consult',
+                        createdAt: firebase.firestore.FieldValue.serverTimestamp()
+                    });
+                    setNoteDraft('');
+                    setPanelTab('notes');
+                    setPanelOpen(true);
+                    showToast('Catatan disimpan.');
+                } catch (error) {
+                    showToast('Catatan gagal disimpan.');
+                }
+            };
+
+            const deleteNote = async (note) => {
+                if (!db || !userId || !note || !note.id) return;
+                try {
+                    await db.collection('artifacts').doc(appId).collection('users').doc(userId).collection('consultNotes').doc(note.id).delete();
+                    showToast('Catatan dihapus.');
+                } catch (error) {
+                    showToast('Catatan gagal dihapus.');
+                }
+            };
+
+
+            const renameSession = async (session, title) => {
+                if (!db || !userId || !session || !String(title).trim()) return;
+                try {
+                    await db.collection('artifacts').doc(appId).collection('users').doc(userId).collection('consultations').doc(session.id).update({ title: String(title).trim().slice(0, 120) });
+                    showToast('Judul diperbarui.');
+                } catch (error) {
+                    showToast('Gagal mengubah judul.');
+                }
+            };
+
+            const togglePin = async (session) => {
+                if (!db || !userId || !session) return;
+                try {
+                    await db.collection('artifacts').doc(appId).collection('users').doc(userId).collection('consultations').doc(session.id).update({ pinned: !session.pinned });
+                } catch (error) {
+                    showToast('Gagal menyematkan percakapan.');
+                }
+            };
+
+            const openModule = (actionId, message) => {
+                const index = messages.findIndex(item => item.id === message.id);
+                const question = lastQuestionFor(index < 0 ? messages.length : index);
+                const seed = question || String(message.text || '').slice(0, 400);
+                if (actionId === 'drafting' && typeof setInitialChatData === 'function') {
+                    setInitialChatData({ text: seed });
+                }
+                const targets = { 'legal-opinion': 'legal-opinion', drafting: 'rara-drafting', 'doc-review': 'doc-review' };
+                const target = targets[actionId];
+                if (target && typeof setActiveTab === 'function') setActiveTab(target);
+            };
+
+            const followUpsFor = (message, index) => {
+                if (message.sender !== 'ai') return [];
+                if (lastAiMessage && message.id !== lastAiMessage.id) return [];
+                const question = lastQuestionFor(index);
+                return traBuildFollowUps(question, message.text, traCollectSources(message), usedFollowUpsRef.current);
+            };
+
+            const handleFollowUpPick = (text) => {
+                usedFollowUpsRef.current.add(text);
+                if (loading) return;
+                handleSubmit(null, text);
+            };
 
             const ChatWelcomeScreen = () => (
-                <div className="h-full flex flex-col items-center justify-center text-center px-6 py-16">
-                    <div className="w-14 h-14 rounded-2xl flex items-center justify-center bg-[var(--color-primary-violet-light)] border border-[#C9E0FB] text-[var(--color-primary-violet)] mb-7">
-                        <MessagesSquareIcon className="w-6 h-6" />
-                    </div>
+                <div className="tra-welcome">
+                    <div className="tra-welcome-icon"><MessagesSquareIcon className="w-6 h-6" /></div>
                     <span className="eyebrow">Rara AI</span>
-                    <h1 className="mt-4 text-[34px] md:text-[42px] leading-tight text-[var(--color-text-primary)]">Ada yang bisa Rara bantu?</h1>
-                    <p className="mt-3 max-w-md text-[14px] leading-relaxed text-[var(--color-text-secondary)]">Tanyakan persoalan hukum Indonesia, atau lampirkan dokumen PDF/DOCX untuk dianalisis.</p>
+                    <h1 className="tra-welcome-title">Ada yang bisa Rara bantu?</h1>
+                    <p className="tra-welcome-sub">Tanyakan persoalan hukum Indonesia, minta analisis peraturan, atau lampirkan dokumen PDF, DOCX, atau XLSX untuk dibaca bersama.</p>
+                    <div className="tra-welcome-grid">
+                        {[
+                            'Apa ketentuan terbaru mengenai PKWT dan batas jangka waktunya?',
+                            'Ringkas kewajiban pemberi kerja menurut UU Ketenagakerjaan.',
+                            'Bagaimana langkah hukum jika klien wanprestasi?'
+                        ].map((item, index) => (
+                            <button key={index} type="button" className="tra-welcome-card" onClick={() => handleSubmit(null, item)}>
+                                <span className="tra-welcome-card-icon"><MessagesSquareIcon className="w-4 h-4" /></span>
+                                <span>{item}</span>
+                            </button>
+                        ))}
+                    </div>
                 </div>
             );
 
+            const stageLabel = stage || 'Menyiapkan jawaban';
+
             return (
-                <div className="w-full h-full flex flex-col bg-[var(--color-background)]">
-                    <MobileHistoryDropdown
-                        isOpen={isHistoryDropdownOpen}
-                        onClose={() => setIsHistoryDropdownOpen(false)}
+                <div className="tra-workspace">
+                    <TraHistoryPanel
+                        open={historyOpen}
+                        onClose={() => setHistoryOpen(false)}
                         sessions={sessions}
                         activeSessionId={activeSessionId}
-                        onSessionSelect={setActiveSessionId}
-                        onDeleteSession={onDeleteSession}
-                        onNewSession={() => setActiveSessionId(null)}
-                        title="Riwayat Konsultasi"
+                        onSelect={setActiveSessionId}
+                        onNew={() => setActiveSessionId(null)}
+                        onDelete={onDeleteSession}
+                        onRename={renameSession}
+                        onTogglePin={togglePin}
                     />
-                    <header className="relative flex items-center gap-3 px-4 md:px-6 h-[68px] border-b border-[var(--color-border)] flex-shrink-0 bg-[var(--color-background)]">
-                        <button onClick={() => setIsHistoryDropdownOpen(true)} className="p-1.5 -ml-1.5 rounded-lg text-[var(--color-text-secondary)] md:hidden hover:bg-[var(--color-surface-hover)]">
-                            <MenuIcon className="w-5 h-5" />
+                    <header className="tra-header">
+                        <button type="button" className="tra-icon-btn tra-header-history" onClick={() => setHistoryOpen(true)} title="Riwayat konsultasi">
+                            <TraHistoryIcon className="w-[18px] h-[18px]" />
                         </button>
-                        <div className="w-9 h-9 rounded-xl flex items-center justify-center flex-shrink-0 bg-[var(--color-primary-violet-light)] border border-[#C9E0FB] text-[var(--color-primary-violet)]">
-                            <MessagesSquareIcon className="w-[18px] h-[18px]" />
+                        <div className="tra-header-id">
+                            <div className="tra-header-avatar"><MessagesSquareIcon className="w-[18px] h-[18px]" /></div>
+                            <div className="tra-header-text">
+                                <h2 className="tra-header-title">Tanya Rara</h2>
+                                <p className="tra-header-sub">
+                                    <span className={'tra-status-dot' + (isAiTyping ? ' is-busy' : '')}></span>
+                                    {isAiTyping ? stageLabel : 'Asisten AI Hukum Anda'}
+                                </p>
+                            </div>
                         </div>
-                        <div className="min-w-0 flex-1">
-                            <h2 className="text-[14px] font-bold tracking-tight text-[var(--color-text-primary)]">Tanya Rara</h2>
-                            <p className="flex items-center gap-1.5 text-[11px] text-[var(--color-text-secondary)] mt-0.5"><span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>Siap membantu</p>
-                        </div>
-                        <div className="flex justify-end items-center gap-2">
-                            <CorpusBadge db={db} userId={userId} appId={appId} className="grd-corpus--chat" />
-                            <Label className="flex-shrink-0 hidden sm:block">Yurisdiksi</Label>
-                            <Select value={jurisdiction} onValueChange={setJurisdiction} className="!h-9 !text-xs !w-auto !min-w-[138px]"><SelectItem value="ID">Indonesia</SelectItem><SelectItem value="INTL">Internasional</SelectItem></Select>
+                        <div className="tra-header-actions">
+                            <CorpusBadge db={db} userId={userId} appId={appId} />
+                            <div className="tra-jurisdiction">
+                                <Label className="hidden sm:block">Yurisdiksi</Label>
+                                <Select value={jurisdiction} onValueChange={setJurisdiction} className="!h-9 !text-xs !w-auto !min-w-[132px]">
+                                    <SelectItem value="ID">Indonesia</SelectItem>
+                                    <SelectItem value="INTL">Internasional</SelectItem>
+                                </Select>
+                            </div>
+                            <button
+                                type="button"
+                                className={'tra-panel-toggle' + (panelOpen ? ' is-active' : '')}
+                                onClick={() => setPanelOpen(open => !open)}
+                                title="Panel sumber hukum & catatan"
+                            >
+                                <TraPanelIcon className="w-4 h-4" />
+                                <span className="hidden lg:inline">Sumber{panelSources.length ? ' (' + panelSources.length + ')' : ''}</span>
+                            </button>
                         </div>
                     </header>
 
-                    <div ref={chatContainerRef} className="flex-1 overflow-y-auto smooth-scroll chat-container">
-                        {isNewChat ? <ChatWelcomeScreen /> : (
-                            <div className="w-full px-4 md:px-6 py-6 md:py-10">
-                                <div className="mx-auto w-full max-w-3xl flex flex-col gap-8">
-                                    {messages.map((msg, index) => (
-                                        <div key={msg.id || index} className="fade-in">
-                                            {msg.sender === 'user' ? (
-                                                <div className="flex flex-col items-end gap-1.5">
-                                                    <div className="max-w-[88%] md:max-w-[78%] rounded-2xl rounded-br-md px-4 py-3 button-primary-gradient text-white">
-                                                        <pre className="whitespace-pre-wrap font-sans text-[14px] leading-relaxed font-medium">{msg.text}</pre>
+                    <div className="tra-body">
+                        <section className="tra-main">
+                            <div ref={chatContainerRef} className="tra-scroll">
+                                {isNewChat ? <ChatWelcomeScreen /> : (
+                                    <div className="tra-thread">
+                                        {messages.map((msg, index) => (
+                                            <div key={msg.id || index} className="tra-turn fade-in">
+                                                {msg.sender === 'user' ? (
+                                                    <div className="tra-user-row">
+                                                        <div className="tra-user-bubble">
+                                                            <pre className="tra-user-text">{msg.text}</pre>
+                                                        </div>
+                                                        <span className="tra-time">{formatTime(msg.createdAt)}</span>
                                                     </div>
-                                                    <span className="text-[11px] text-[var(--color-text-secondary)] pr-1">{formatTime(msg.createdAt)}</span>
-                                                </div>
-                                            ) : (
-                                                <div className="flex items-start gap-3">
-                                                    <div className="w-8 h-8 rounded-lg flex-shrink-0 flex items-center justify-center bg-[var(--color-primary-violet-light)] border border-[#C9E0FB] text-[var(--color-primary-violet)] mt-0.5">
-                                                        <SparklesIcon className="w-4 h-4" />
-                                                    </div>
-                                                    <div className="min-w-0 flex-1">
-                                                        {msg.notice === 'grounding-unavailable' ? (
-                                                            <div className="grd-alert">
-                                                                <div className="grd-alert-head">Sumber hukum belum bisa diambil</div>
-                                                                <p className="grd-alert-body">{msg.text}</p>
+                                                ) : (
+                                                    <div className="tra-ai-row">
+                                                        <div className="tra-ai-avatar"><SparklesIcon className="w-4 h-4" /></div>
+                                                        <div className="tra-ai-content">
+                                                            <div className="tra-ai-head">
+                                                                <span className="tra-ai-name">Rara AI</span>
+                                                                {msg.grounding && msg.grounding.model ? <span className="tra-ai-tag">{traPrettifyModel(msg.grounding.model)}</span> : null}
+                                                                {msg.grounding && (msg.grounding.sources || []).length > 0 ? <span className="tra-ai-tag tra-ai-tag--src">Berbasis sumber web</span> : null}
+                                                                <span className="tra-time tra-time--inline">{formatTime(msg.createdAt)}</span>
                                                             </div>
-                                                        ) : (
-                                                            <div className="chat-output text-[var(--color-text-primary)]" dangerouslySetInnerHTML={{ __html: formatMessage(msg.text) }} />
-                                                        )}
-                                                        <GroundingPanel grounding={msg.grounding} />
-                                                        <div className="flex items-center gap-1 mt-3">
-                                                            <span className="text-[11px] text-[var(--color-text-secondary)] mr-1">{formatTime(msg.createdAt)}</span>
-                                                            {msg.text && <CopyButton textToCopy={msg.text} />}
+                                                            {msg.notice === 'grounding-unavailable' ? (
+                                                                <div className="grd-alert">
+                                                                    <div className="grd-alert-head">Sumber hukum belum bisa diambil</div>
+                                                                    <p className="grd-alert-body">{msg.text}</p>
+                                                                </div>
+                                                            ) : (
+                                                                <TraStructuredAnswer
+                                                                    text={msg.text}
+                                                                    sourceCount={traCollectSources(msg).length}
+                                                                    onCite={(index2) => handleCitationClick(msg, index2)}
+                                                                />
+                                                            )}
+                                                            {(msg.grounding && (msg.grounding.sources || []).length > 0) ? (
+                                                                <button type="button" className="tra-src-strip" onClick={() => openSources(msg, 'sources')}>
+                                                                    <TraBookIcon className="w-3.5 h-3.5" />
+                                                                    <span>{traCollectSources(msg).length} sumber dirujuk</span>
+                                                                    <span className="tra-src-strip-meta">{msg.grounding.cached ? 'Cache' : 'Live'} · {groundingDateLabel(msg.grounding.fetchedAt) || '—'}</span>
+                                                                    <TraExternalIcon className="w-3 h-3" />
+                                                                </button>
+                                                            ) : null}
+                                                            <TraActionToolbar
+                                                                message={msg}
+                                                                sourceCount={traCollectSources(msg).length}
+                                                                onCopy={(text) => copyText(text, msg.id)}
+                                                                onSave={saveAnswer}
+                                                                onRegenerate={regenerate}
+                                                                onShare={shareAnswer}
+                                                                onFeedback={sendFeedback}
+                                                                onViewSources={(message) => openSources(message, 'sources')}
+                                                                onModuleAction={openModule}
+                                                                busy={regeneratingId === msg.id}
+                                                                copiedLabel={copiedId === msg.id ? 'Tersalin' : ''}
+                                                            />
+                                                            <TraFollowUps items={followUpsFor(msg, index)} onPick={handleFollowUpPick} />
                                                         </div>
                                                     </div>
+                                                )}
+                                            </div>
+                                        ))}
+                                        {isAiTyping && (
+                                            <div className="tra-ai-row fade-in">
+                                                <div className="tra-ai-avatar"><SparklesIcon className="w-4 h-4" /></div>
+                                                <div className="tra-ai-content">
+                                                    <div className="tra-stage">
+                                                        <TraLoaderIcon className="w-3.5 h-3.5 animate-spin" />
+                                                        <span>{stageLabel}</span>
+                                                        <span className="tra-stage-dots"><i></i><i></i><i></i></span>
+                                                    </div>
+                                                    <p className="tra-stage-note">Hanya menampilkan langkah yang benar-benar dijalankan.</p>
                                                 </div>
-                                            )}
-                                        </div>
-                                    ))}
-                                    {isAiTyping && (
-                                        <div className="flex items-start gap-3 fade-in">
-                                            <div className="w-8 h-8 rounded-lg flex-shrink-0 flex items-center justify-center bg-[var(--color-primary-violet-light)] border border-[#C9E0FB] text-[var(--color-primary-violet)]">
-                                                <SparklesIcon className="w-4 h-4" />
                                             </div>
-                                            <div className="flex items-center gap-1.5 pt-2.5">
-                                                <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-text-secondary)] animate-bounce"></span>
-                                                <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-text-secondary)] animate-bounce" style={{ animationDelay: '0.15s' }}></span>
-                                                <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-text-secondary)] animate-bounce" style={{ animationDelay: '0.3s' }}></span>
-                                            </div>
+                                        )}
+                                    </div>
+                                )}
+                            </div>
+
+                            <div className="tra-composer-wrap">
+                                <div className="tra-composer-inner">
+                                    {attachment && (
+                                        <div className="tra-attach">
+                                            <TraPlainIcon className="w-4 h-4" />
+                                            <span className="tra-attach-name">{attachment.name}</span>
+                                            <span className="tra-attach-size">{(attachment.size / 1024).toFixed(0)} KB</span>
+                                            <button type="button" className="tra-icon-btn tra-icon-btn--xs" onClick={removeAttachment} title="Hapus lampiran"><XIcon className="w-3.5 h-3.5" /></button>
                                         </div>
                                     )}
+                                    {extracting && <div className="tra-progress"><span></span></div>}
+                                    <form className="tra-composer" onSubmit={(event) => { event.preventDefault(); handleSubmit(); }}>
+                                        <input type="file" ref={fileInputRef} onChange={handleAttachmentChange} accept=".pdf,.docx,.xlsx,.xls" className="hidden" />
+                                        <textarea
+                                            ref={textareaRef}
+                                            value={input}
+                                            onChange={(event) => setInput(event.target.value)}
+                                            onKeyDown={handleKeyDown}
+                                            placeholder={isMobile ? "Ketik pertanyaan hukum..." : "Ketik pertanyaan atau lampirkan dokumen (PDF, DOCX, XLSX)..."}
+                                            disabled={loading}
+                                            rows="1"
+                                            className="tra-textarea"
+                                        />
+                                        <div className="tra-composer-actions">
+                                            <button type="button" className="tra-icon-btn" onClick={() => fileInputRef.current.click()} title="Lampirkan dokumen" disabled={loading}>
+                                                <PaperclipIcon className="w-[18px] h-[18px]" />
+                                            </button>
+                                            {loading ? (
+                                                <button type="button" className="tra-send tra-send--stop" onClick={handleStop} title="Hentikan">
+                                                    <TraStopIcon className="w-4 h-4 text-white" />
+                                                </button>
+                                            ) : (
+                                                <button type="submit" className="tra-send" disabled={!input.trim() && !attachment} title="Kirim">
+                                                    <SendIcon className="w-[18px] h-[18px] text-white" />
+                                                </button>
+                                            )}
+                                        </div>
+                                    </form>
+                                    <div className="tra-composer-foot">
+                                        <span>Enter mengirim · Shift + Enter baris baru</span>
+                                        <span>Rara AI dapat membuat kesalahan. Verifikasi informasi hukum penting.</span>
+                                    </div>
                                 </div>
                             </div>
-                        )}
-                    </div>
+                        </section>
 
-                    <div className="px-4 md:px-6 pt-1 pb-4 md:pb-5 flex-shrink-0 bg-[var(--color-background)] border-t border-[var(--color-border)]">
-                        <div className="mx-auto w-full max-w-3xl">
-                            {attachment && (
-                                <div className="px-3.5 py-2.5 mb-2.5 bg-[var(--color-container-background)] border border-[var(--color-border)] rounded-xl flex items-center justify-between text-sm">
-                                    <div className="flex items-center gap-2.5 text-[var(--color-text-primary)] font-medium truncate">
-                                        <PaperclipIcon className="w-4 h-4 flex-shrink-0 text-[var(--color-text-secondary)]" />
-                                        <span className="truncate text-[13px]">{attachment.name}</span>
-                                    </div>
-                                    <button onClick={removeAttachment} className="p-1.5 text-[var(--color-text-secondary)] hover:text-red-400 hover:bg-red-500/10 rounded-lg transition-colors">
-                                        <XIcon className="w-4 h-4" />
-                                    </button>
-                                </div>
-                            )}
-                            <form onSubmit={(e) => { e.preventDefault(); handleSubmit(); }} className="flex items-end gap-1.5 p-2 rounded-2xl bg-[var(--color-container-background)] border border-[var(--color-border)] focus-within:border-[var(--color-primary-violet)] transition-colors shadow-[0_6px_20px_rgba(15,42,74,0.08)]">
-                                <input type="file" ref={fileInputRef} onChange={handleAttachmentChange} accept=".pdf,.docx" className="hidden" />
-                                <button type="button" onClick={() => fileInputRef.current.click()} className="w-10 h-10 flex items-center justify-center rounded-xl text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)] transition-colors flex-shrink-0" title="Lampirkan dokumen"><PaperclipIcon className="w-[18px] h-[18px]" /></button>
-                                <textarea ref={textareaRef} value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={handleKeyDown} placeholder={isMobile ? "Ketik pesan..." : "Ketik pesan atau lampirkan dokumen..."} disabled={loading} rows="1" className="flex-1 w-full bg-transparent px-1 py-2.5 text-[14px] leading-relaxed text-[var(--color-text-primary)] placeholder:text-[var(--color-text-secondary)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 resize-none" />
-                                <Button type="submit" disabled={(!input.trim() && !attachment) || loading} className="!w-10 !h-10 !p-0 flex-shrink-0 !rounded-xl"><SendIcon className="w-[18px] h-[18px] text-white" /></Button>
-                            </form>
-                            <p className="mt-2.5 text-center text-[10.5px] text-[var(--color-text-secondary)]">Rara AI dapat membuat kesalahan. Verifikasi informasi hukum penting.</p>
-                        </div>
+                        <TraContextPanel
+                            open={panelOpen}
+                            tab={panelTab}
+                            setTab={setPanelTab}
+                            sources={panelSources}
+                            grounding={panelMessage && panelMessage.grounding}
+                            structure={panelStructure}
+                            notes={notes}
+                            noteDraft={noteDraft}
+                            setNoteDraft={setNoteDraft}
+                            noteWorkspace={noteWorkspace}
+                            setNoteWorkspace={setNoteWorkspace}
+                            onSaveNote={() => saveNote()}
+                            onDeleteNote={deleteNote}
+                            onOpenNote={(note) => { if (note.sessionId) { setActiveSessionId(note.sessionId); } setPanelOpen(false); }}
+                            onClose={() => setPanelOpen(false)}
+                            onCollapse={() => setPanelOpen(false)}
+                        />
                     </div>
+                    {panelOpen && isMobile && <div className="tra-sheet-backdrop" onClick={() => setPanelOpen(false)} />}
+                    {toast ? <div className="tra-toast">{toast}</div> : null}
                 </div>
             );
         }
+        // --- END: Tanya Rara Workspace ---
 
         // Full implementations of other feature cards
         function KbliAnalysisCard({ db, userId, activeSessionId, setActiveSessionId, sessions, onDeleteSession }) {
@@ -7364,7 +8350,7 @@ ${JSON.stringify(finalFormData, null, 2)}`;
                 const commonProps = { db, userId, activeSessionId, setActiveSessionId, sessions, onDeleteSession: openDeleteConfirm };
                 switch (activeTab) {
                     case 'dashboard': return <Dashboard setActiveTab={setActiveTab} setInitialChatData={setInitialChatData} menuItems={dashboardFeatureItems} recentDocs={recentDocs} docStats={docStats} />;
-                    case 'consult': return <ConsultationCard {...commonProps} initialChatData={initialChatData} setInitialChatData={setInitialChatData} />;
+                    case 'consult': return <ConsultationCard {...commonProps} setActiveTab={setActiveTab} initialChatData={initialChatData} setInitialChatData={setInitialChatData} />;
                     case 'kbli-analysis': return <KbliAnalysisCard {...commonProps} />;
                     case 'doc-review': return <DocumentReviewCard {...commonProps} />;
                     case 'doc-translate': return <DocumentTranslateCard {...commonProps} />;
